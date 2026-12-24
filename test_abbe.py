@@ -5,7 +5,7 @@ from abbe import Settings, source, simulate, jones, rotate
 
 class Imaging(unittest.TestCase):
     def test_fixed_length_lines(self):
-        a = simulate(Settings(width=1600, length_mode="fixed"))
+        a = simulate(Settings(pattern="custom_lines", width=1600, length_mode="fixed"))
         self.assertEqual(a.shape, (512, 512))
         self.assertEqual(len(source(Settings())), 492)
         self.assertTrue(np.all(a[256, [216, 256, 296]] > .75))
@@ -19,11 +19,11 @@ class Imaging(unittest.TestCase):
         self.assertAlmostEqual(np.linalg.norm(e), 1)
 
     def test_clear(self):
-        p = Settings(lines=1, pixels=64, width=5120, height=5120, samples=9)
+        p = Settings(pattern="custom_lines", lines=1, pixels=64, width=5120, height=5120, samples=9)
         np.testing.assert_allclose(simulate(p), 1, atol=1e-12)
 
     def test_full_fft(self):
-        p = Settings(width=1600, length_mode="fixed", pixels=129, samples=9, focus=120)
+        p = Settings(pattern="custom_lines", width=1600, length_mode="fixed", pixels=129, samples=9, focus=120, zernike=[0.]*6+[.02]+[0.]*30)
         f = np.fft.fftfreq(p.pixels, p.step)
         x, y = np.meshgrid(f, f)
         mask = (400*2000/(p.pixels*p.step)**2 * np.sinc(400*x)
@@ -65,7 +65,7 @@ class Imaging(unittest.TestCase):
     def test_holes(self):
         from abbe import spectrum
         f = np.zeros((1, 1))
-        for pattern, count in [('hole', 1), ('holes', 9)]:
+        for pattern, count in [('hole', 1), ("custom_holes", 9)]:
             p = Settings(pattern=pattern)
             expected = np.pi*200**2*count/(512*20)**2
             self.assertAlmostEqual(spectrum(p, f, f).item(), expected)
@@ -89,8 +89,8 @@ class Imaging(unittest.TestCase):
         np.testing.assert_allclose(gram, np.eye(37), atol=1e-12)
 
     def test_zernike_piston_and_spherical(self):
-        opts = dict(pixels=128, samples=9)
-        ref = simulate(Settings(**opts))
+        opts = dict(pixels=128, samples=9, pattern="custom_lines")
+        ref = simulate(Settings(**opts, zernike=[0.]*6+[.02]+[0.]*30))
         z = [0.]*37
         z[0], z[6] = .4, .02
         np.testing.assert_allclose(simulate(Settings(**opts, zernike=z)), ref, atol=1e-12)
@@ -102,7 +102,7 @@ class Imaging(unittest.TestCase):
 
     def test_optics(self):
         from abbe import optics
-        (phase, rc), rays = optics(Settings(polarization='s'))
+        (phase, rc), rays = optics(Settings(polarization="s", zernike=[0.]*6+[.02]+[0.]*30))
         self.assertEqual(rays.shape, (492, 6))
         np.testing.assert_allclose(rays[:, 0]*rays[:, 2]+rays[:, 1]*rays[:, 4], 0, atol=1e-14)
         self.assertTrue(np.isnan(rc[0, 0]))
@@ -115,7 +115,7 @@ class Imaging(unittest.TestCase):
         disk = source(Settings(illumination='disk', outer=.4))
         self.assertTrue(np.any(np.all(disk == 0, axis=1)))
         np.testing.assert_equal(disk, source(Settings(inner=0, outer=.4)))
-        opts = dict(illumination='txt', pixels=128)
+        opts = dict(pattern="custom_lines", illumination='txt', pixels=128)
         x = simulate(Settings(**opts, source_txt='.6 0'))
         y = simulate(Settings(**opts, source_txt='0 .6'))
         both = simulate(Settings(**opts, source_txt='# test\n.6,0,2\n0 .6 1'))
@@ -125,7 +125,7 @@ class Imaging(unittest.TestCase):
                 source(Settings(**opts, source_txt=txt))
 
     def test_dense_direction(self):
-        opts = dict(pixels=128, samples=9, zernike=[0.]*37)
+        opts = dict(width=1200, pixels=128, samples=9, zernike=[0.]*37)
         x = simulate(Settings(**opts, direction='x', polarization='x'))
         y = simulate(Settings(**opts, direction='y', polarization='y'))
         np.testing.assert_allclose(x.T, y, atol=1e-12)
@@ -136,4 +136,15 @@ class Imaging(unittest.TestCase):
         self.assertEqual(Settings(pixels=128, step=25, reduction=5).line_length, 16000)
         image = simulate(p)
         np.testing.assert_allclose(image, np.broadcast_to(image[0], image.shape), atol=1e-12)
-        self.assertAlmostEqual(image.max(), .26361304)
+        np.testing.assert_allclose(image, .25, atol=1e-12)
+
+    def test_dense_repetition(self):
+        self.assertEqual(Settings().zernike, (0.,)*37)
+        for pattern in ['lines', 'holes']:
+            opts = dict(pattern=pattern, pixels=128, samples=9, width=1200,
+                        pitch_x=2400, pitch_y=3200)
+            a = simulate(Settings(**opts))
+            self.assertGreater(np.ptp(a), .01)
+            np.testing.assert_allclose(a[:, 30:], a[:, :-30], atol=1e-12)
+            np.testing.assert_allclose(a[40:], a[:-40], atol=1e-12)
+            np.testing.assert_allclose(a, simulate(Settings(**opts, lines=1, rows=1)))

@@ -39,11 +39,11 @@ class Settings:
     cell: float = 80
     txt: str = ''
 
-    zernike: tuple[float, ...] | list[float] = (0.,)*6 + (.02,) + (0.,)*30
+    zernike: tuple[float, ...] | list[float] = (0.,)*37
 
     @property
     def line_length(self):
-        if self.pattern == 'lines' and self.length_mode == 'full':
+        if self.pattern == 'lines' or (self.pattern == 'custom_lines' and self.length_mode == 'full'):
             return self.step*self.pixels*self.reduction
         return self.height
 
@@ -53,7 +53,7 @@ class Settings:
                        for c in self.zernike)):
             raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
         choices = dict(length_mode=('full', 'fixed'), illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
-                       pattern=('line','lines','hole','holes','txt'),
+                       pattern=('line','lines','hole','holes','custom_lines','custom_holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
             if getattr(self, key) not in options:
@@ -78,22 +78,29 @@ class Settings:
             raise ValueError('圆形照明需要 0 < σ ≤ 1')
         if self.illumination == 'annular' and not 0 <= self.inner < self.outer <= 1:
             raise ValueError('需要 0 ≤ 内 σ < 外 σ ≤ 1')
+        if self.step >= self.wavelength/(4*self.na):
+            raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
+        if self.pattern in ('lines', 'holes'):
+            if self.pattern == 'holes' and min(self.pitch_x, self.pitch_y) < self.diameter:
+                raise ValueError('孔中心距不能小于孔径')
+            if max(periods(self)) > self.step*self.pixels:
+                raise ValueError('密集图案周期超出视场，请减小周期或使用自定义')
+            return
         if self.pattern == 'txt':
             span = max(parse_txt(self.txt).shape)*self.cell
-        elif self.pattern in ('hole', 'holes'):
+        elif self.pattern in ('hole', 'custom_holes'):
             span = self.diameter
-            if self.pattern == 'holes':
+            if self.pattern == 'custom_holes':
                 if ((self.lines > 1 and self.pitch_x < span) or
                         (self.rows > 1 and self.pitch_y < span)):
                     raise ValueError('孔中心距不能小于孔径')
                 span += max((self.lines-1)*self.pitch_x, (self.rows-1)*self.pitch_y)
         else:
-            count = self.lines if self.pattern == 'lines' else 1
+            count = self.lines if self.pattern == 'custom_lines' else 1
             span = max(self.line_length, self.width*(count+(count-1)/self.ratio))
         if span > self.step*self.pixels*self.reduction:
             raise ValueError('图案超过视场，请增加采样数或像素间距')
-        if self.step >= self.wavelength/(4*self.na):
-            raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
+
 
 
 def parse_source(text):
@@ -188,7 +195,18 @@ def array_factor(t, count):
     return count*np.sinc(count*(t-k))/np.sinc(t-k)*np.cos(np.pi*(count-1)*k)
 
 
+def periods(p):
+    """Wafer-side unit cell. A zero period denotes an invariant axis."""
+    if p.pattern == 'lines':
+        pitch = p.width*(1+1/p.ratio)/p.reduction
+        return (pitch, 0) if p.direction == 'x' else (0, pitch)
+    if p.pattern == 'holes':
+        return p.pitch_x/p.reduction, p.pitch_y/p.reduction
+    return (p.pixels*p.step,)*2
+
+
 def spectrum(p, fx, fy):
+    cell_area = (p.pixels*p.step)**2
     if p.pattern == 'txt':
         values = parse_txt(p.txt)
         cell = p.cell/p.reduction
@@ -199,21 +217,25 @@ def spectrum(p, fx, fy):
 
         area = basis(fy, len(values)) @ values @ basis(fx, values.shape[1]).T
         area *= cell**2*np.sinc(cell*fx)*np.sinc(cell*fy)
-    elif p.pattern in ('hole', 'holes'):
+    elif p.pattern in ('hole', 'holes', 'custom_holes'):
         radius = p.diameter/(2*p.reduction)
         t = 2*np.pi*radius*np.hypot(fx, fy)
         area = np.pi*radius**2*np.divide(2*j1(t), t, out=np.ones_like(t), where=t!=0)
         if p.pattern == 'holes':
+            cell_area = np.prod(periods(p))
+        if p.pattern == 'custom_holes':
             area *= array_factor(fx*p.pitch_x/p.reduction, p.lines)
             area *= array_factor(fy*p.pitch_y/p.reduction, p.rows)
     else:
-        if p.pattern == 'lines' and p.direction == 'y':
+        if p.pattern in ('lines', 'custom_lines') and p.direction == 'y':
             fx, fy = fy, fx
         w, h = p.width/p.reduction, p.line_length/p.reduction
         area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
         if p.pattern == 'lines':
+            cell_area = h*max(periods(p))
+        if p.pattern == 'custom_lines':
             area *= array_factor(fx*w*(1+1/p.ratio), p.lines)
-    mask = area/(p.pixels*p.step)**2
+    mask = area/cell_area
     if p.tone == 'dark':
         return ((fx == 0) & (fy == 0)).astype(float)-mask
     return mask
@@ -269,33 +291,44 @@ def simulate(p=Settings()):
     p.validate()
     points, weights = weighted_source(p)
     n = p.pixels
-    radius = n*p.step*p.na/p.wavelength
-    b = int(np.floor(2*radius))
+    periodic = p.pattern in ('lines', 'holes')
+    px, py = periods(p)
+    def orders(period):
+        bound = int(np.floor(2*period*p.na/p.wavelength))
+        return np.arange(-bound, bound+1)
+
+    fx, fy = orders(px), orders(py)
+    bx, by = len(fx)//2, len(fy)//2
     # Intensity bandwidth is twice the pupil radius. Accumulate on a
     # compact alias-free grid, then Fourier interpolate to output pixels.
-    m = next_fast_len(2*b+1)
+    m = next_fast_len(max(len(fx), len(fy)))
     if len(points)*m*m > 45_000_000:
         raise ValueError('计算量过大，请减少光源采样数或视场')
     total = np.zeros((m, m))
     clear = 0.
-    f = np.arange(-b, b+1)
-    freq = f/(n*p.step)
-    mask = spectrum(p, freq[None, :], freq[:, None])
+    kx, ky = fx/(px or 1), fy/(py or 1)
+    mask = spectrum(p, kx[None, :], ky[:, None])
     grid = np.zeros((3, m, m), complex)
     for (sx, sy), weight in zip(points, weights):
         e = polarization(p, sx, sy)
-        x, y = f/radius+sx, f/radius+sy
+        x, y = kx*p.wavelength/p.na+sx, ky*p.wavelength/p.na+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
         a, d = x[ix], y[iy]
         u, v, cw, phase, rc = pupil_terms(p, a, d)
         pupil = rc*np.exp(1j*phase)
         grid.fill(0)
-        grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
+        grid[:, fy[iy], fx[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
         field = ifft2(grid, norm='forward')
         total += weight*np.sum(abs(field)**2, axis=0)
-        clear += weight*rc[(ix == b) & (iy == b)].item()**2
+        clear += weight*rc[(ix == bx) & (iy == by)].item()**2
     coeff = fft2(total/clear, norm='forward')
+    idx = np.ix_(fy, fx)
+    if periodic:
+        # Evaluate the unit-cell Fourier series without rounding the pitch to pixels.
+        pos = (np.arange(n)-n//2)*p.step
+        ex = np.exp(2j*np.pi*np.outer(kx, pos))
+        ey = np.exp(2j*np.pi*np.outer(pos, ky))
+        return np.maximum(0, (ey @ coeff[idx] @ ex).real)
     out = np.zeros((n, n), complex)
-    idx = np.ix_(f, f)
     out[idx] = coeff[idx]
     return np.maximum(0, np.fft.fftshift(ifft2(out, norm='forward').real))

@@ -44,11 +44,11 @@ class Settings:
     cell: float = 80
     txt: str = ''
 
-    zernike: tuple[float, ...] | list[float] = (0.,)*6 + (.02,) + (0.,)*30
+    zernike: tuple[float, ...] | list[float] = (0.,)*37
 
     @property
     def line_length(self):
-        if self.pattern == 'lines' and self.length_mode == 'full':
+        if self.pattern == 'lines' or (self.pattern == 'custom_lines' and self.length_mode == 'full'):
             return self.step*self.pixels*self.reduction
         return self.height
 
@@ -58,7 +58,7 @@ class Settings:
                        for c in self.zernike)):
             raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
         choices = dict(length_mode=('full', 'fixed'), illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
-                       pattern=('line','lines','hole','holes','txt'),
+                       pattern=('line','lines','hole','holes','custom_lines','custom_holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
             if getattr(self, key) not in options:
@@ -83,22 +83,29 @@ class Settings:
             raise ValueError('圆形照明需要 0 < σ ≤ 1')
         if self.illumination == 'annular' and not 0 <= self.inner < self.outer <= 1:
             raise ValueError('需要 0 ≤ 内 σ < 外 σ ≤ 1')
+        if self.step >= self.wavelength/(4*self.na):
+            raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
+        if self.pattern in ('lines', 'holes'):
+            if self.pattern == 'holes' and min(self.pitch_x, self.pitch_y) < self.diameter:
+                raise ValueError('孔中心距不能小于孔径')
+            if max(periods(self)) > self.step*self.pixels:
+                raise ValueError('密集图案周期超出视场，请减小周期或使用自定义')
+            return
         if self.pattern == 'txt':
             span = max(parse_txt(self.txt).shape)*self.cell
-        elif self.pattern in ('hole', 'holes'):
+        elif self.pattern in ('hole', 'custom_holes'):
             span = self.diameter
-            if self.pattern == 'holes':
+            if self.pattern == 'custom_holes':
                 if ((self.lines > 1 and self.pitch_x < span) or
                         (self.rows > 1 and self.pitch_y < span)):
                     raise ValueError('孔中心距不能小于孔径')
                 span += max((self.lines-1)*self.pitch_x, (self.rows-1)*self.pitch_y)
         else:
-            count = self.lines if self.pattern == 'lines' else 1
+            count = self.lines if self.pattern == 'custom_lines' else 1
             span = max(self.line_length, self.width*(count+(count-1)/self.ratio))
         if span > self.step*self.pixels*self.reduction:
             raise ValueError('图案超过视场，请增加采样数或像素间距')
-        if self.step >= self.wavelength/(4*self.na):
-            raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
+
 
 
 def parse_source(text):
@@ -193,7 +200,18 @@ def array_factor(t, count):
     return count*np.sinc(count*(t-k))/np.sinc(t-k)*np.cos(np.pi*(count-1)*k)
 
 
+def periods(p):
+    """Wafer-side unit cell. A zero period denotes an invariant axis."""
+    if p.pattern == 'lines':
+        pitch = p.width*(1+1/p.ratio)/p.reduction
+        return (pitch, 0) if p.direction == 'x' else (0, pitch)
+    if p.pattern == 'holes':
+        return p.pitch_x/p.reduction, p.pitch_y/p.reduction
+    return (p.pixels*p.step,)*2
+
+
 def spectrum(p, fx, fy):
+    cell_area = (p.pixels*p.step)**2
     if p.pattern == 'txt':
         values = parse_txt(p.txt)
         cell = p.cell/p.reduction
@@ -204,21 +222,25 @@ def spectrum(p, fx, fy):
 
         area = basis(fy, len(values)) @ values @ basis(fx, values.shape[1]).T
         area *= cell**2*np.sinc(cell*fx)*np.sinc(cell*fy)
-    elif p.pattern in ('hole', 'holes'):
+    elif p.pattern in ('hole', 'holes', 'custom_holes'):
         radius = p.diameter/(2*p.reduction)
         t = 2*np.pi*radius*np.hypot(fx, fy)
         area = np.pi*radius**2*np.divide(2*j1(t), t, out=np.ones_like(t), where=t!=0)
         if p.pattern == 'holes':
+            cell_area = np.prod(periods(p))
+        if p.pattern == 'custom_holes':
             area *= array_factor(fx*p.pitch_x/p.reduction, p.lines)
             area *= array_factor(fy*p.pitch_y/p.reduction, p.rows)
     else:
-        if p.pattern == 'lines' and p.direction == 'y':
+        if p.pattern in ('lines', 'custom_lines') and p.direction == 'y':
             fx, fy = fy, fx
         w, h = p.width/p.reduction, p.line_length/p.reduction
         area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
         if p.pattern == 'lines':
+            cell_area = h*max(periods(p))
+        if p.pattern == 'custom_lines':
             area *= array_factor(fx*w*(1+1/p.ratio), p.lines)
-    mask = area/(p.pixels*p.step)**2
+    mask = area/cell_area
     if p.tone == 'dark':
         return ((fx == 0) & (fy == 0)).astype(float)-mask
     return mask
@@ -274,34 +296,45 @@ def simulate(p=Settings()):
     p.validate()
     points, weights = weighted_source(p)
     n = p.pixels
-    radius = n*p.step*p.na/p.wavelength
-    b = int(np.floor(2*radius))
+    periodic = p.pattern in ('lines', 'holes')
+    px, py = periods(p)
+    def orders(period):
+        bound = int(np.floor(2*period*p.na/p.wavelength))
+        return np.arange(-bound, bound+1)
+
+    fx, fy = orders(px), orders(py)
+    bx, by = len(fx)//2, len(fy)//2
     # Intensity bandwidth is twice the pupil radius. Accumulate on a
     # compact alias-free grid, then Fourier interpolate to output pixels.
-    m = next_fast_len(2*b+1)
+    m = next_fast_len(max(len(fx), len(fy)))
     if len(points)*m*m > 45_000_000:
         raise ValueError('计算量过大，请减少光源采样数或视场')
     total = np.zeros((m, m))
     clear = 0.
-    f = np.arange(-b, b+1)
-    freq = f/(n*p.step)
-    mask = spectrum(p, freq[None, :], freq[:, None])
+    kx, ky = fx/(px or 1), fy/(py or 1)
+    mask = spectrum(p, kx[None, :], ky[:, None])
     grid = np.zeros((3, m, m), complex)
     for (sx, sy), weight in zip(points, weights):
         e = polarization(p, sx, sy)
-        x, y = f/radius+sx, f/radius+sy
+        x, y = kx*p.wavelength/p.na+sx, ky*p.wavelength/p.na+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
         a, d = x[ix], y[iy]
         u, v, cw, phase, rc = pupil_terms(p, a, d)
         pupil = rc*np.exp(1j*phase)
         grid.fill(0)
-        grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
+        grid[:, fy[iy], fx[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
         field = ifft2(grid, norm='forward')
         total += weight*np.sum(abs(field)**2, axis=0)
-        clear += weight*rc[(ix == b) & (iy == b)].item()**2
+        clear += weight*rc[(ix == bx) & (iy == by)].item()**2
     coeff = fft2(total/clear, norm='forward')
+    idx = np.ix_(fy, fx)
+    if periodic:
+        # Evaluate the unit-cell Fourier series without rounding the pitch to pixels.
+        pos = (np.arange(n)-n//2)*p.step
+        ex = np.exp(2j*np.pi*np.outer(kx, pos))
+        ey = np.exp(2j*np.pi*np.outer(pos, ky))
+        return np.maximum(0, (ey @ coeff[idx] @ ex).real)
     out = np.zeros((n, n), complex)
-    idx = np.ix_(f, f)
     out[idx] = coeff[idx]
     return np.maximum(0, np.fft.fftshift(ifft2(out, norm='forward').real))
 
@@ -406,11 +439,13 @@ field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <label>图案<select name="pattern">
 <option value="lines">密集线</option><option value="line">孤立线</option>
 <option value="hole">孤立孔</option><option value="holes">密集孔</option>
-<option value="txt">导入 TXT</option></select></label>
+<option value="custom">自定义</option><option value="txt">导入 TXT</option></select></label>
 <label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
 <option value="dark">暗条纹 / 暗孔</option></select></label>
+<label>自定义类型<select id="shape"><option value="custom_lines">条纹</option><option value="custom_holes">圆孔阵列</option></select></label>
+<small id="denseNote" style="grid-column:1/-1">按周期铺满掩模，边缘裁切。设置数量请选择“自定义”。</small>
 <label>长度模式<select name="length_mode"><option value="full">铺满视场</option><option value="fixed">指定长度</option></select></label>
-<label>密集线排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
+<label>条纹排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
 <label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
@@ -425,7 +460,7 @@ field('na').closest('fieldset').insertAdjacentHTML('afterend',`
 <label>导入像差 TXT<input id="zfile" type="file" accept=".txt,text/plain"></label>
 <p>UTF-8，≤ 64 KiB。按 Z1–Z37 顺序每行一个系数，共 37 行；或每行写编号和系数，如 <code>Z7 0.02</code>、<code>8,-0.01</code>。支持空格、制表符、逗号与 # 注释。导入替换全部系数，未列项归零。</p>
 <output id="zstatus" role="status"></output>
-<section><button type="button" id="zero">全部清零</button><button type="button" id="zdefault">恢复 Z7 默认值</button></section>
+<section><button type="button" id="zero">全部清零</button></section>
 <div id="terms"></div></details>`);
 const names=['活塞','X 倾斜','Y 倾斜','离焦','正像散','斜像散','X 彗差','Y 彗差','球差'];
 const terms=__FRINGE__.map(([n,m],i)=>{
@@ -449,7 +484,7 @@ function setTerms(values,message){
 }
 $('terms').oninput=()=>{countTerms();$('zstatus').textContent='已手动修改'};
 $('zero').onclick=()=>setTerms(Array(37).fill(0),'已清零');
-$('zdefault').onclick=()=>setTerms(defaults.zernike,'已恢复默认系数');
+
 function parseZ(text){
  const lines=text.split(/\r\n?|\n/).map(s=>s.split('#')[0].trim()).filter(Boolean);
  const values=Array(37).fill(0), seen=new Set();
@@ -482,9 +517,12 @@ $('zfile').onchange=async()=>{
 };
 countTerms();
 function syncFields(){
- const mode=field('pattern').value;
- const active={line:['width','height'],lines:['width','height','lines','ratio','direction','length_mode'],
- hole:['diameter'],holes:['diameter','lines','rows','pitch_x','pitch_y'],txt:['cell','file']};
+ const custom=field('pattern').value==='custom';
+ const mode=custom?$('shape').value:field('pattern').value;
+ $('denseNote').hidden=!['lines','holes'].includes(mode);
+ show($('shape'),custom);
+ const active={line:['width','height'],lines:['width','ratio','direction'],custom_lines:['width','height','lines','ratio','direction','length_mode'],
+ hole:['diameter'],holes:['diameter','pitch_x','pitch_y'],custom_holes:['diameter','lines','rows','pitch_x','pitch_y'],txt:['cell','file']};
  function show(input,visible){
   input.parentNode.hidden=!visible;
   input.disabled=!visible;
@@ -495,8 +533,8 @@ function syncFields(){
  for(const k of ['outer','samples'])show(field(k),light!=='txt');
  field('outer').parentNode.firstChild.data=light==='disk'?'半径 σ':'外 σ';
  for(const k of Object.values(active).flat())show(field(k),active[mode].includes(k));
- if(mode==='lines')show(field('height'),field('length_mode').value==='fixed');
- field('lines').parentNode.firstChild.data=mode==='holes'?'孔列数':'条纹数';
+ if(mode==='custom_lines')show(field('height'),field('length_mode').value==='fixed');
+ field('lines').parentNode.firstChild.data=mode==='custom_holes'?'孔列数':'条纹数';
  for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
 }
 form.onchange=syncFields;
@@ -614,7 +652,26 @@ function drawMask(){
   const w=tmp.width*p.cell,h=tmp.height*p.cell;
   g.imageSmoothingEnabled=false;g.drawImage(tmp,-w/2,-h/2,w,h);
   detail=tmp.width+' × '+tmp.height+' · 单元 '+p.cell+' nm';
- }else if(p.pattern.startsWith('hole')){
+ }else if(['lines','holes'].includes(p.pattern)){
+  const lines=p.pattern==='lines', pitch=p.width*(1+1/p.ratio);
+  const dx=lines?pitch:p.pitch_x,dy=lines?pitch:p.pitch_y;
+  const tile=document.createElement('canvas');
+  tile.width=tile.height=512;
+  const ctx=tile.getContext('2d');
+  ctx.fillStyle=bg;ctx.fillRect(0,0,512,512);ctx.fillStyle=fg;
+  if(lines){
+   const w=512*p.width/dx;
+   ctx.fillRect(256-w/2,0,w,512);
+   if(p.direction==='y')g.rotate(Math.PI/2);
+   detail='线宽 '+p.width+' nm · 周期 '+Number(pitch.toPrecision(6))+' nm · 沿 '+p.direction.toUpperCase()+' 排列';
+  }else{
+   ctx.beginPath();ctx.ellipse(256,256,256*p.diameter/dx,256*p.diameter/dy,0,0,2*Math.PI);ctx.fill();
+   detail='孔径 '+p.diameter+' nm · 中心距 '+dx+' × '+dy+' nm';
+  }
+  const pattern=g.createPattern(tile,'repeat');
+  pattern.setTransform(new DOMMatrix().translate(-dx/2,-dy/2).scale(dx/512,dy/512));
+  g.fillStyle=pattern;g.fillRect(-span/2,-span/2,span,span);
+ }else if(p.pattern==='hole'||p.pattern==='custom_holes'){
   const nx=p.lines||1,ny=p.rows||1;
   for(let i=0;i<nx;i++)for(let j=0;j<ny;j++){
    g.beginPath();g.arc((i-(nx-1)/2)*(p.pitch_x||0),(j-(ny-1)/2)*(p.pitch_y||0),p.diameter/2,0,2*Math.PI);g.fill();
@@ -695,6 +752,7 @@ $('form').onreset=()=>setTimeout(()=>{setTerms(defaults.zernike,'');syncFields()
 $('form').onsubmit=async e=>{
  e.preventDefault();if($('run').disabled)return;
  const params=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,field(k).type==='number'?Number(v):v]));
+ if(params.pattern==='custom')params.pattern=$('shape').value;
  params.zernike=terms.map(el=>Number(el.value));
  $('msg').className='';$('msg').textContent='正在计算…';$('read').textContent='';
  $('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=true);
@@ -716,6 +774,8 @@ $('form').onsubmit=async e=>{
   const charts=new Float32Array(await optics.arrayBuffer());
   const buf=await res.arrayBuffer();data=new Float32Array(buf,4);p=params;render();drawOptics(charts);drawMask();
   $('msg').textContent=p.pixels+' × '+p.pixels+' px　·　'+new DataView(buf).getUint32(0,true)+' 个光源点　·　全透强度 = 1';
+  if(['lines','holes'].includes(p.pattern)&&data.every(v=>v===data[0]))
+   $('msg').textContent+=' · 空间像均匀，请检查周期与光瞳通带';
   $('save').disabled=false;
  }catch(err){$('msg').className='bad';$('msg').textContent=err.message+(bitmap?'（保留上次结果）':'')}
  finally{$('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=false);syncFields()}
@@ -766,7 +826,7 @@ import numpy as np
 
 class Imaging(unittest.TestCase):
     def test_fixed_length_lines(self):
-        a = simulate(Settings(width=1600, length_mode="fixed"))
+        a = simulate(Settings(pattern="custom_lines", width=1600, length_mode="fixed"))
         self.assertEqual(a.shape, (512, 512))
         self.assertEqual(len(source(Settings())), 492)
         self.assertTrue(np.all(a[256, [216, 256, 296]] > .75))
@@ -780,11 +840,11 @@ class Imaging(unittest.TestCase):
         self.assertAlmostEqual(np.linalg.norm(e), 1)
 
     def test_clear(self):
-        p = Settings(lines=1, pixels=64, width=5120, height=5120, samples=9)
+        p = Settings(pattern="custom_lines", lines=1, pixels=64, width=5120, height=5120, samples=9)
         np.testing.assert_allclose(simulate(p), 1, atol=1e-12)
 
     def test_full_fft(self):
-        p = Settings(width=1600, length_mode="fixed", pixels=129, samples=9, focus=120)
+        p = Settings(pattern="custom_lines", width=1600, length_mode="fixed", pixels=129, samples=9, focus=120, zernike=[0.]*6+[.02]+[0.]*30)
         f = np.fft.fftfreq(p.pixels, p.step)
         x, y = np.meshgrid(f, f)
         mask = (400*2000/(p.pixels*p.step)**2 * np.sinc(400*x)
@@ -824,7 +884,7 @@ class Imaging(unittest.TestCase):
 
     def test_holes(self):
         f = np.zeros((1, 1))
-        for pattern, count in [('hole', 1), ('holes', 9)]:
+        for pattern, count in [('hole', 1), ("custom_holes", 9)]:
             p = Settings(pattern=pattern)
             expected = np.pi*200**2*count/(512*20)**2
             self.assertAlmostEqual(spectrum(p, f, f).item(), expected)
@@ -846,8 +906,8 @@ class Imaging(unittest.TestCase):
         np.testing.assert_allclose(gram, np.eye(37), atol=1e-12)
 
     def test_zernike_piston_and_spherical(self):
-        opts = dict(pixels=128, samples=9)
-        ref = simulate(Settings(**opts))
+        opts = dict(pixels=128, samples=9, pattern="custom_lines")
+        ref = simulate(Settings(**opts, zernike=[0.]*6+[.02]+[0.]*30))
         z = [0.]*37
         z[0], z[6] = .4, .02
         np.testing.assert_allclose(simulate(Settings(**opts, zernike=z)), ref, atol=1e-12)
@@ -858,7 +918,7 @@ class Imaging(unittest.TestCase):
                 Settings(zernike=invalid).validate()
 
     def test_optics(self):
-        (phase, rc), rays = optics(Settings(polarization='s'))
+        (phase, rc), rays = optics(Settings(polarization="s", zernike=[0.]*6+[.02]+[0.]*30))
         self.assertEqual(rays.shape, (492, 6))
         np.testing.assert_allclose(rays[:, 0]*rays[:, 2]+rays[:, 1]*rays[:, 4], 0, atol=1e-14)
         self.assertTrue(np.isnan(rc[0, 0]))
@@ -871,7 +931,7 @@ class Imaging(unittest.TestCase):
         disk = source(Settings(illumination='disk', outer=.4))
         self.assertTrue(np.any(np.all(disk == 0, axis=1)))
         np.testing.assert_equal(disk, source(Settings(inner=0, outer=.4)))
-        opts = dict(illumination='txt', pixels=128)
+        opts = dict(pattern="custom_lines", illumination='txt', pixels=128)
         x = simulate(Settings(**opts, source_txt='.6 0'))
         y = simulate(Settings(**opts, source_txt='0 .6'))
         both = simulate(Settings(**opts, source_txt='# test\n.6,0,2\n0 .6 1'))
@@ -881,7 +941,7 @@ class Imaging(unittest.TestCase):
                 source(Settings(**opts, source_txt=txt))
 
     def test_dense_direction(self):
-        opts = dict(pixels=128, samples=9, zernike=[0.]*37)
+        opts = dict(width=1200, pixels=128, samples=9, zernike=[0.]*37)
         x = simulate(Settings(**opts, direction='x', polarization='x'))
         y = simulate(Settings(**opts, direction='y', polarization='y'))
         np.testing.assert_allclose(x.T, y, atol=1e-12)
@@ -892,7 +952,18 @@ class Imaging(unittest.TestCase):
         self.assertEqual(Settings(pixels=128, step=25, reduction=5).line_length, 16000)
         image = simulate(p)
         np.testing.assert_allclose(image, np.broadcast_to(image[0], image.shape), atol=1e-12)
-        self.assertAlmostEqual(image.max(), .26361304)
+        np.testing.assert_allclose(image, .25, atol=1e-12)
+
+    def test_dense_repetition(self):
+        self.assertEqual(Settings().zernike, (0.,)*37)
+        for pattern in ['lines', 'holes']:
+            opts = dict(pattern=pattern, pixels=128, samples=9, width=1200,
+                        pitch_x=2400, pitch_y=3200)
+            a = simulate(Settings(**opts))
+            self.assertGreater(np.ptp(a), .01)
+            np.testing.assert_allclose(a[:, 30:], a[:, :-30], atol=1e-12)
+            np.testing.assert_allclose(a[40:], a[:-40], atol=1e-12)
+            np.testing.assert_allclose(a, simulate(Settings(**opts, lines=1, rows=1)))
 
 
 if __name__ == "__main__":
