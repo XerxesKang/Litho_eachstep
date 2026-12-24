@@ -189,7 +189,7 @@ def parse_txt(text):
         rows.append(fields)
     if not rows:
         raise ValueError('请选择非空的 TXT 掩模')
-    return np.array(rows[::-1], dtype=float)
+    return np.array(rows[::-1], dtype=np.uint8)
 
 
 def polarization(p, sx, sy):
@@ -410,8 +410,9 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
         xname, yname = 'qx', 'qy'
         values = maps[int(kind == 'rc'), ::-1]
     elif kind == 'mask':
-        axis = axis*p.reduction
-        values = mask_samples(p, axis)
+        # Pixel centres, top row first, matching the mask file convention.
+        centres = (np.arange(p.pixels)-(p.pixels-1)/2)*p.step*p.reduction
+        values = mask_samples(p, centres)[::-1]
     elif kind in ('aerial', 'profile_x', 'profile_y'):
         values = image if image is not None else simulate(p)
         if kind != 'aerial':
@@ -423,7 +424,9 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
         raise ValueError('未知数据类型')
 
     buf = BytesIO()
-    if fmt in ('txt', 'mesh', 'mat'):
+    if kind == 'mask' and fmt in ('csv', 'txt', 'mesh'):
+        np.savetxt(buf, values, fmt='%d', delimiter=',' if fmt == 'csv' else '\t')
+    elif fmt in ('txt', 'mesh', 'mat'):
         if not grid:
             values = cut[:, None]
         if fmt == 'mat':
@@ -506,7 +509,7 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <option value="1">全视场</option><option value="2">中心 2×</option><option value="4">中心 4×</option>
 <option value="8">中心 8×</option><option value="16">中心 16×</option></select></section>
 <p id="maskSize"></p><canvas class="optic" id="maskCanvas" width="1000" height="1000"></canvas>
-<section><small id="maskSpan"></small><small>白色透光 · 深色遮光</small></section></article>
+<section><small id="maskSpan"></small><small>1 白色透光 · 0 深色遮光</small></section></article>
 <article id="illum" hidden>
 <section><h2>光源采样 · 偏振方向</h2><output id="polname"></output></section>
 <label>偏振箭头 <select id="arrowSize"><option value="34">大</option><option value="52">特大</option><option value="18">紧凑</option></select></label>
@@ -635,7 +638,20 @@ $('zfile').onchange=async()=>{
  }finally{controls.forEach(el=>el.disabled=false)}
 };
 countTerms();
+field('step').parentNode.insertAdjacentHTML('afterend',`
+<label>CD_ideal (nm) · 只读
+<input id="CD_ideal" readonly style="background:#e5f4f1;color:#09665e;font-weight:700"></label>`);
+function updateCD(){
+ const mode=field('pattern').value==='custom'?$('shape').value:field('pattern').value;
+ const size=field(mode.includes('hole')?'diameter':'width').valueAsNumber;
+ const reduction=field('reduction').valueAsNumber;
+ const cd=$('CD_ideal');
+ cd.title=mode==='txt'?'矩阵没有唯一标称尺寸':(mode.includes('hole')?'孔径':'线宽')+' ÷ 缩小倍率';
+ cd.value=mode==='txt'?'不适用':size>0&&reduction>0?String(Number((size/reduction).toPrecision(10))):'—';
+}
+form.addEventListener('input',updateCD);
 function syncFields(){
+ updateCD();
  const custom=field('pattern').value==='custom';
  const mode=custom?$('shape').value:field('pattern').value;
  $('denseNote').hidden=!['lines','holes'].includes(mode);
@@ -1138,10 +1154,10 @@ class Imaging(unittest.TestCase):
             csv = BytesIO(export_data(p, kind, 'csv'))
             header = csv.readline().decode().strip().split(',')
             table = np.loadtxt(csv, delimiter=',')
-            if kind == 'source':
+            if kind in ('source', 'mask'):
                 csv.seek(0)
                 expected = np.loadtxt(csv, delimiter=',')
-                self.assertEqual(expected.shape, (9, 9))
+                self.assertEqual(expected.shape, (9, 9) if kind == 'source' else (64, 64))
             elif kind.startswith('profile'):
                 self.assertEqual(header[1], 'intensity')
                 expected = table[:, 1:]
@@ -1199,6 +1215,23 @@ class Imaging(unittest.TestCase):
             q = Settings(illumination='txt', source_txt=saved, pattern='custom_lines', pixels=128)
             np.testing.assert_equal(simulate(q), simulate(p))
             np.testing.assert_equal(loadmat(BytesIO(export_data(q, 'source', 'mat')))['source'], raw)
+
+    def test_binary_mask_files(self):
+        from io import BytesIO
+        from scipy.io import loadmat
+        for tone in ('bright', 'dark'):
+            p = Settings(pattern='txt', txt='10\n00', cell=1280, pixels=32, tone=tone)
+            expected = np.zeros((32, 32), dtype=np.uint8)
+            expected[:16, :16] = 1
+            if tone == 'dark':
+                expected = 1-expected
+            mat = loadmat(BytesIO(export_data(p, 'mask', 'mat')))['mask']
+            self.assertEqual(mat.dtype, np.uint8)
+            np.testing.assert_array_equal(mat, expected)
+            for fmt in ('txt', 'csv', 'mesh'):
+                raw = export_data(p, 'mask', fmt)
+                self.assertFalse(set(raw)-set(b'01,\t\n'))
+                np.testing.assert_array_equal(np.loadtxt(BytesIO(raw), delimiter=',' if fmt == 'csv' else None), expected)
 
 
 if __name__ == "__main__":

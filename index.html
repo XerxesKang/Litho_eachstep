@@ -55,7 +55,7 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <option value="1">全视场</option><option value="2">中心 2×</option><option value="4">中心 4×</option>
 <option value="8">中心 8×</option><option value="16">中心 16×</option></select></section>
 <p id="maskSize"></p><canvas class="optic" id="maskCanvas" width="1000" height="1000"></canvas>
-<section><small id="maskSpan"></small><small>白色透光 · 深色遮光</small></section></article>
+<section><small id="maskSpan"></small><small>1 白色透光 · 0 深色遮光</small></section></article>
 <article id="illum" hidden>
 <section><h2>光源采样 · 偏振方向</h2><output id="polname"></output></section>
 <label>偏振箭头 <select id="arrowSize"><option value="34">大</option><option value="52">特大</option><option value="18">紧凑</option></select></label>
@@ -184,7 +184,20 @@ $('zfile').onchange=async()=>{
  }finally{controls.forEach(el=>el.disabled=false)}
 };
 countTerms();
+field('step').parentNode.insertAdjacentHTML('afterend',`
+<label>CD_ideal (nm) · 只读
+<input id="CD_ideal" readonly style="background:#e5f4f1;color:#09665e;font-weight:700"></label>`);
+function updateCD(){
+ const mode=field('pattern').value==='custom'?$('shape').value:field('pattern').value;
+ const size=field(mode.includes('hole')?'diameter':'width').valueAsNumber;
+ const reduction=field('reduction').valueAsNumber;
+ const cd=$('CD_ideal');
+ cd.title=mode==='txt'?'矩阵没有唯一标称尺寸':(mode.includes('hole')?'孔径':'线宽')+' ÷ 缩小倍率';
+ cd.value=mode==='txt'?'不适用':size>0&&reduction>0?String(Number((size/reduction).toPrecision(10))):'—';
+}
+form.addEventListener('input',updateCD);
 function syncFields(){
+ updateCD();
  const custom=field('pattern').value==='custom';
  const mode=custom?$('shape').value:field('pattern').value;
  $('denseNote').hidden=!['lines','holes'].includes(mode);

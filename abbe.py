@@ -184,7 +184,7 @@ def parse_txt(text):
         rows.append(fields)
     if not rows:
         raise ValueError('请选择非空的 TXT 掩模')
-    return np.array(rows[::-1], dtype=float)
+    return np.array(rows[::-1], dtype=np.uint8)
 
 
 def polarization(p, sx, sy):
@@ -405,8 +405,9 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
         xname, yname = 'qx', 'qy'
         values = maps[int(kind == 'rc'), ::-1]
     elif kind == 'mask':
-        axis = axis*p.reduction
-        values = mask_samples(p, axis)
+        # Pixel centres, top row first, matching the mask file convention.
+        centres = (np.arange(p.pixels)-(p.pixels-1)/2)*p.step*p.reduction
+        values = mask_samples(p, centres)[::-1]
     elif kind in ('aerial', 'profile_x', 'profile_y'):
         values = image if image is not None else simulate(p)
         if kind != 'aerial':
@@ -418,7 +419,9 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
         raise ValueError('未知数据类型')
 
     buf = BytesIO()
-    if fmt in ('txt', 'mesh', 'mat'):
+    if kind == 'mask' and fmt in ('csv', 'txt', 'mesh'):
+        np.savetxt(buf, values, fmt='%d', delimiter=',' if fmt == 'csv' else '\t')
+    elif fmt in ('txt', 'mesh', 'mat'):
         if not grid:
             values = cut[:, None]
         if fmt == 'mat':

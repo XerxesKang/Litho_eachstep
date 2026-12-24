@@ -163,10 +163,10 @@ class Imaging(unittest.TestCase):
             csv = BytesIO(export_data(p, kind, 'csv'))
             header = csv.readline().decode().strip().split(',')
             table = np.loadtxt(csv, delimiter=',')
-            if kind == 'source':
+            if kind in ('source', 'mask'):
                 csv.seek(0)
                 expected = np.loadtxt(csv, delimiter=',')
-                self.assertEqual(expected.shape, (9, 9))
+                self.assertEqual(expected.shape, (9, 9) if kind == 'source' else (64, 64))
             elif kind.startswith('profile'):
                 self.assertEqual(header[1], 'intensity')
                 expected = table[:, 1:]
@@ -227,3 +227,21 @@ class Imaging(unittest.TestCase):
             q = Settings(illumination='txt', source_txt=saved, pattern='custom_lines', pixels=128)
             np.testing.assert_equal(simulate(q), simulate(p))
             np.testing.assert_equal(loadmat(BytesIO(export_data(q, 'source', 'mat')))['source'], raw)
+
+    def test_binary_mask_files(self):
+        from abbe import export_data
+        from io import BytesIO
+        from scipy.io import loadmat
+        for tone in ('bright', 'dark'):
+            p = Settings(pattern='txt', txt='10\n00', cell=1280, pixels=32, tone=tone)
+            expected = np.zeros((32, 32), dtype=np.uint8)
+            expected[:16, :16] = 1
+            if tone == 'dark':
+                expected = 1-expected
+            mat = loadmat(BytesIO(export_data(p, 'mask', 'mat')))['mask']
+            self.assertEqual(mat.dtype, np.uint8)
+            np.testing.assert_array_equal(mat, expected)
+            for fmt in ('txt', 'csv', 'mesh'):
+                raw = export_data(p, 'mask', fmt)
+                self.assertFalse(set(raw)-set(b'01,\t\n'))
+                np.testing.assert_array_equal(np.loadtxt(BytesIO(raw), delimiter=',' if fmt == 'csv' else None), expected)
