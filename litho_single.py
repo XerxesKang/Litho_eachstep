@@ -115,23 +115,37 @@ def parse_source(text):
         if not line:
             continue
         fields = line.split(',') if ',' in line else line.split()
+        if len(fields) > 101 or len(rows) >= 101:
+            raise ValueError('光源方阵最大为 101 × 101')
         try:
-            if len(fields) not in (2, 3):
-                raise ValueError
-            x, y, *power = map(float, fields)
-            weight = power[0] if power else 1.
-            if not np.isfinite([x, y, weight]).all() or np.hypot(x, y) > 1 or weight < 0:
-                raise ValueError
+            row = list(map(float, fields))
         except ValueError:
-            raise ValueError(f'光源 TXT 第 {number} 行需要单位圆内的 σx、σy 和可选非负强度') from None
-        if weight:
-            rows.append((x, y, weight))
-        if len(rows) > 10201:
-            raise ValueError('光源最多 10201 个有效点')
-    if not rows:
-        raise ValueError('光源 TXT 至少需要一个正强度点')
-    data = np.array(rows)
-    return data[:, :2], data[:, 2]/data[:, 2].max()
+            raise ValueError(f'光源第 {number} 行含无效数值，请移除表头和坐标') from None
+        if not np.isfinite(row).all() or min(row) < 0:
+            raise ValueError(f'光源第 {number} 行权重必须为非负有限数')
+        rows.append(row)
+    n = len(rows)
+    if n < 3 or any(len(row) != n for row in rows):
+        raise ValueError('需要 3×3 至 101×101 的光源权重方阵，每行 N 个数')
+    return np.asarray(rows)
+
+
+def source_grid(p):
+    """Return x, y and raw weights, with positive y at the top."""
+    imported = p.illumination == 'txt'
+    weights = parse_source(p.source_txt) if imported else None
+    axis = np.linspace(-1, 1, len(weights) if imported else p.samples)
+    x, y = np.meshgrid(axis, axis[::-1])
+    r = np.hypot(x, y)
+    if imported:
+        if np.any(weights[r > 1+1e-12] > 0):
+            raise ValueError('光源单位圆外的权重必须为 0')
+    else:
+        inner = 0 if p.illumination == 'disk' else p.inner
+        weights = ((r >= inner-1e-12) & (r <= p.outer+1e-12)).astype(float)
+    if not weights.any():
+        raise ValueError('光源单位圆内至少需要一个正权重点')
+    return x, y, weights
 
 
 def source(p):
@@ -139,15 +153,9 @@ def source(p):
 
 
 def weighted_source(p):
-    if p.illumination == 'txt':
-        return parse_source(p.source_txt)
-    inner = 0 if p.illumination == 'disk' else p.inner
-    x, y = np.meshgrid(*[np.linspace(-1, 1, p.samples)]*2)
-    r = np.hypot(x, y)
-    keep = (r >= inner-1e-12) & (r <= p.outer+1e-12)
-    if not keep.any():
-        raise ValueError('照明区域内无采样点，请提高光源采样数')
-    return np.column_stack((x[keep], y[keep])), np.ones(keep.sum())
+    x, y, weights = source_grid(p)
+    keep = weights > 0
+    return np.column_stack((x[keep], y[keep])), weights[keep]/weights.max()
 
 
 def jones(angle, phase):
@@ -395,11 +403,7 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
     grid = True
     xname, yname = 'x_nm', 'y_nm'
     if kind == 'source':
-        grid = False
-        _, rays = charts if charts is not None else optics(p)
-        _, weights = weighted_source(p)
-        columns = dict(zip(('sigma_x', 'sigma_y', 'Ex_real', 'Ex_imag', 'Ey_real', 'Ey_imag'), rays.T))
-        columns['weight'] = weights
+        _, _, values = source_grid(p)
     elif kind in ('phase_rad', 'rc'):
         maps, _ = charts if charts is not None else optics(p)
         axis = np.linspace(-1, 1, maps.shape[-1])
@@ -420,15 +424,14 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
 
     buf = BytesIO()
     if fmt in ('txt', 'mesh', 'mat'):
-        if kind == 'source':
-            # Ex/Ey real and imaginary parts, followed by relative intensity.
-            values = np.column_stack((rays[:, 2:], weights))
-        elif not grid:
+        if not grid:
             values = cut[:, None]
         if fmt == 'mat':
             savemat(buf, {kind: values})
         else:
-            np.savetxt(buf, values, fmt='%.15g', delimiter='\t')
+            np.savetxt(buf, values, fmt='%.17g' if kind == 'source' else '%.15g', delimiter='\t')
+    elif fmt == 'csv' and kind == 'source':
+        np.savetxt(buf, values, fmt='%.17g', delimiter=',')
     elif fmt == 'csv':
         sep = ','
         if grid:
@@ -545,9 +548,12 @@ for(const [title,fields] of groups){
 const form=$('form'), field=k=>form.elements.namedItem(k);
 field('inner').parentNode.insertAdjacentHTML('beforebegin',`
 <label>照明方式<select name="illumination"><option value="annular">环形</option>
-<option value="disk">圆形</option><option value="txt">导入 TXT</option></select></label>
-<label style="grid-column:1/-1">光源 TXT · UTF-8，≤ 512 KiB，最多 10201 个有效点。每行 σx σy [相对强度]，例如 0.6 0 1。坐标无量纲，半径 ≤ 1。强度非负，省略为 1，零值忽略。空格、制表符或逗号分列，# 注释。
-<input id="srcfile" type="file" accept=".txt,text/plain" required></label>`);
+<option value="disk">圆形</option><option value="txt">导入权重方阵</option></select></label>
+<label style="grid-column:1/-1">光源权重方阵 · UTF-8 TXT / CSV / MESH，≤ 512 KiB。N×N（3–101），无表头、坐标。列 σx 从 −1 到 +1，行 σy 从 +1 到 −1。非负权重，单位圆外填 0，至少一个正值。空格、制表符或逗号分列，# 注释。示例
+<pre>0 0 0
+0 1 0
+0 0 0</pre>
+<input id="srcfile" type="file" accept=".txt,.csv,.mesh,text/plain,text/csv" required></label>`);
 field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <label>图案<select name="pattern">
 <option value="lines">密集线</option><option value="line">孤立线</option>
@@ -874,7 +880,7 @@ $('map').onpointermove=e=>{
 $('dir').onchange=$('zoom').onchange=draw;
 const datasets={
  image:{aerial:'空间像',profile_x:'X 中心截线',profile_y:'Y 中心截线'},
- illum:{source:'光源与偏振'},maskView:{mask:'掩模透过率'},
+ illum:{source:'光源权重方阵'},maskView:{mask:'掩模透过率'},
  objective:{phase_rad:'相位差 (rad)',rc:'RC 振幅系数'}
 };
 function chooseData(view){
@@ -909,7 +915,7 @@ $('form').onsubmit=async e=>{
  try{
   if(params.illumination==='txt'){
    const src=$('srcfile').files[0];
-   if(src.size>524288)throw Error('光源 TXT 不能超过 512 KiB');
+   if(src.size>524288)throw Error('光源文件不能超过 512 KiB');
    params.source_txt=await src.text();
   }
   if(params.pattern==='txt'){
@@ -1086,9 +1092,12 @@ class Imaging(unittest.TestCase):
         self.assertTrue(np.any(np.all(disk == 0, axis=1)))
         np.testing.assert_equal(disk, source(Settings(inner=0, outer=.4)))
         opts = dict(pattern="custom_lines", illumination='txt', pixels=128)
-        x = simulate(Settings(**opts, source_txt='.6 0'))
-        y = simulate(Settings(**opts, source_txt='0 .6'))
-        both = simulate(Settings(**opts, source_txt='# test\n.6,0,2\n0 .6 1'))
+        def image(wx, wy):
+            matrix = np.zeros((5, 5))
+            matrix[2, 3], matrix[1, 2] = wx, wy
+            text = '\n'.join(' '.join(map(str, row)) for row in matrix)
+            return simulate(Settings(**opts, source_txt=text))
+        x, y, both = image(1, 0), image(0, 1), image(2, 1)
         np.testing.assert_allclose(both, (2*x+y)/3, atol=1e-12)
         for txt in ('', '0 0 -1', '1 1', '0 0 0', '0 nan'):
             with self.assertRaises(ValueError):
@@ -1130,8 +1139,9 @@ class Imaging(unittest.TestCase):
             header = csv.readline().decode().strip().split(',')
             table = np.loadtxt(csv, delimiter=',')
             if kind == 'source':
-                self.assertEqual(header[:2], ['sigma_x', 'sigma_y'])
-                expected = table[:, 2:]
+                csv.seek(0)
+                expected = np.loadtxt(csv, delimiter=',')
+                self.assertEqual(expected.shape, (9, 9))
             elif kind.startswith('profile'):
                 self.assertEqual(header[1], 'intensity')
                 expected = table[:, 1:]
@@ -1169,6 +1179,26 @@ class Imaging(unittest.TestCase):
                         self.assertIn(k, loadmat(BytesIO(payload)))
                     else:
                         self.assertEqual(payload, export_data(p, k, fmt))
+
+    def test_source_matrix_roundtrip(self):
+        from io import BytesIO
+        from scipy.io import loadmat
+        text = '0 0 0\n0 0 0\n0 0 0'
+        for value in ['0', '-1', 'nan', 'inf']:
+            with self.assertRaises(ValueError):
+                source(Settings(illumination='txt', source_txt=text.replace('0', value)))
+        with self.assertRaises(ValueError):
+            source(Settings(illumination='txt', source_txt='1'+text[1:]))
+        grid = '0 0 0 0 0\n0 0 2 0 0\n0 0 0 3 0\n0 0 0 0 0\n0 0 0 0 0'
+        p = Settings(illumination='txt', source_txt=grid, pattern='custom_lines', pixels=128)
+        np.testing.assert_equal(source(p), [[0, .5], [.5, 0]])
+        raw = loadmat(BytesIO(export_data(p, 'source', 'mat')))['source']
+        np.testing.assert_equal(raw, np.loadtxt(grid.splitlines()))
+        for fmt in ('txt', 'mesh', 'csv'):
+            saved = export_data(p, 'source', fmt).decode()
+            q = Settings(illumination='txt', source_txt=saved, pattern='custom_lines', pixels=128)
+            np.testing.assert_equal(simulate(q), simulate(p))
+            np.testing.assert_equal(loadmat(BytesIO(export_data(q, 'source', 'mat')))['source'], raw)
 
 
 if __name__ == "__main__":

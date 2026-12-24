@@ -116,9 +116,12 @@ class Imaging(unittest.TestCase):
         self.assertTrue(np.any(np.all(disk == 0, axis=1)))
         np.testing.assert_equal(disk, source(Settings(inner=0, outer=.4)))
         opts = dict(pattern="custom_lines", illumination='txt', pixels=128)
-        x = simulate(Settings(**opts, source_txt='.6 0'))
-        y = simulate(Settings(**opts, source_txt='0 .6'))
-        both = simulate(Settings(**opts, source_txt='# test\n.6,0,2\n0 .6 1'))
+        def image(wx, wy):
+            matrix = np.zeros((5, 5))
+            matrix[2, 3], matrix[1, 2] = wx, wy
+            text = '\n'.join(' '.join(map(str, row)) for row in matrix)
+            return simulate(Settings(**opts, source_txt=text))
+        x, y, both = image(1, 0), image(0, 1), image(2, 1)
         np.testing.assert_allclose(both, (2*x+y)/3, atol=1e-12)
         for txt in ('', '0 0 -1', '1 1', '0 0 0', '0 nan'):
             with self.assertRaises(ValueError):
@@ -161,8 +164,9 @@ class Imaging(unittest.TestCase):
             header = csv.readline().decode().strip().split(',')
             table = np.loadtxt(csv, delimiter=',')
             if kind == 'source':
-                self.assertEqual(header[:2], ['sigma_x', 'sigma_y'])
-                expected = table[:, 2:]
+                csv.seek(0)
+                expected = np.loadtxt(csv, delimiter=',')
+                self.assertEqual(expected.shape, (9, 9))
             elif kind.startswith('profile'):
                 self.assertEqual(header[1], 'intensity')
                 expected = table[:, 1:]
@@ -202,3 +206,24 @@ class Imaging(unittest.TestCase):
                         self.assertIn(k, loadmat(BytesIO(payload)))
                     else:
                         self.assertEqual(payload, export_data(p, k, fmt))
+
+    def test_source_matrix_roundtrip(self):
+        from abbe import export_data
+        from io import BytesIO
+        from scipy.io import loadmat
+        text = '0 0 0\n0 0 0\n0 0 0'
+        for value in ['0', '-1', 'nan', 'inf']:
+            with self.assertRaises(ValueError):
+                source(Settings(illumination='txt', source_txt=text.replace('0', value)))
+        with self.assertRaises(ValueError):
+            source(Settings(illumination='txt', source_txt='1'+text[1:]))
+        grid = '0 0 0 0 0\n0 0 2 0 0\n0 0 0 3 0\n0 0 0 0 0\n0 0 0 0 0'
+        p = Settings(illumination='txt', source_txt=grid, pattern='custom_lines', pixels=128)
+        np.testing.assert_equal(source(p), [[0, .5], [.5, 0]])
+        raw = loadmat(BytesIO(export_data(p, 'source', 'mat')))['source']
+        np.testing.assert_equal(raw, np.loadtxt(grid.splitlines()))
+        for fmt in ('txt', 'mesh', 'csv'):
+            saved = export_data(p, 'source', fmt).decode()
+            q = Settings(illumination='txt', source_txt=saved, pattern='custom_lines', pixels=128)
+            np.testing.assert_equal(simulate(q), simulate(p))
+            np.testing.assert_equal(loadmat(BytesIO(export_data(q, 'source', 'mat')))['source'], raw)

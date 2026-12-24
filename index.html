@@ -97,9 +97,12 @@ for(const [title,fields] of groups){
 const form=$('form'), field=k=>form.elements.namedItem(k);
 field('inner').parentNode.insertAdjacentHTML('beforebegin',`
 <label>照明方式<select name="illumination"><option value="annular">环形</option>
-<option value="disk">圆形</option><option value="txt">导入 TXT</option></select></label>
-<label style="grid-column:1/-1">光源 TXT · UTF-8，≤ 512 KiB，最多 10201 个有效点。每行 σx σy [相对强度]，例如 0.6 0 1。坐标无量纲，半径 ≤ 1。强度非负，省略为 1，零值忽略。空格、制表符或逗号分列，# 注释。
-<input id="srcfile" type="file" accept=".txt,text/plain" required></label>`);
+<option value="disk">圆形</option><option value="txt">导入权重方阵</option></select></label>
+<label style="grid-column:1/-1">光源权重方阵 · UTF-8 TXT / CSV / MESH，≤ 512 KiB。N×N（3–101），无表头、坐标。列 σx 从 −1 到 +1，行 σy 从 +1 到 −1。非负权重，单位圆外填 0，至少一个正值。空格、制表符或逗号分列，# 注释。示例
+<pre>0 0 0
+0 1 0
+0 0 0</pre>
+<input id="srcfile" type="file" accept=".txt,.csv,.mesh,text/plain,text/csv" required></label>`);
 field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <label>图案<select name="pattern">
 <option value="lines">密集线</option><option value="line">孤立线</option>
@@ -426,7 +429,7 @@ $('map').onpointermove=e=>{
 $('dir').onchange=$('zoom').onchange=draw;
 const datasets={
  image:{aerial:'空间像',profile_x:'X 中心截线',profile_y:'Y 中心截线'},
- illum:{source:'光源与偏振'},maskView:{mask:'掩模透过率'},
+ illum:{source:'光源权重方阵'},maskView:{mask:'掩模透过率'},
  objective:{phase_rad:'相位差 (rad)',rc:'RC 振幅系数'}
 };
 function chooseData(view){
@@ -461,7 +464,7 @@ $('form').onsubmit=async e=>{
  try{
   if(params.illumination==='txt'){
    const src=$('srcfile').files[0];
-   if(src.size>524288)throw Error('光源 TXT 不能超过 512 KiB');
+   if(src.size>524288)throw Error('光源文件不能超过 512 KiB');
    params.source_txt=await src.text();
   }
   if(params.pattern==='txt'){
