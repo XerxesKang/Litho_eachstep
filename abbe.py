@@ -1,0 +1,122 @@
+"""Vector Abbe aerial imaging. All lengths in nm."""
+from dataclasses import dataclass, asdict
+import numpy as np
+from scipy.fft import fft2, ifft2, next_fast_len
+
+
+@dataclass(frozen=True)
+class Settings:
+    wavelength: float = 365
+    na: float = .9
+    nm: float = 1
+    nw: float = 1
+    reduction: float = 4
+    width: float = 1600
+    height: float = 8000
+    lines: int = 3
+    ratio: float = 1
+    inner: float = .5
+    outer: float = .8
+    samples: int = 41
+    angle: float = 0
+    phase: float = 0
+    pixels: int = 512
+    step: float = 20
+    focus: float = 0
+    coma: float = .02
+    axis: float = 0
+
+    def validate(self):
+        for key, value in asdict(self).items():
+            if type(value) not in (int, float) or not abs(value) <= 1e7:
+                raise ValueError(f'{key} 数值无效')
+        for key, lo, hi in [('lines', 1, 100), ('pixels', 32, 1024), ('samples', 3, 101)]:
+            v = getattr(self, key)
+            if type(v) != int or not lo <= v <= hi:
+                raise ValueError(f'{key} 需要 {lo} 到 {hi} 的整数')
+        if min(self.wavelength, self.na, self.nm, self.nw, self.reduction,
+               self.width, self.height, self.ratio, self.step) < 1e-6:
+            raise ValueError('光学和几何尺寸参数必须为正')
+        if self.na >= min(self.nw, self.nm*self.reduction):
+            raise ValueError('NA 必须小于晶圆折射率和掩模折射率乘缩小率')
+        if not 0 <= self.inner < self.outer <= 1:
+            raise ValueError('需要 0 ≤ 内 σ < 外 σ ≤ 1')
+        span = self.width*(self.lines+(self.lines-1)/self.ratio)
+        if max(span, self.height) > self.step*self.pixels*self.reduction:
+            raise ValueError('图案超过视场，请增加采样数或像素间距')
+        if self.step >= self.wavelength/(4*self.na):
+            raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
+
+
+def source(p):
+    x, y = np.meshgrid(*[np.linspace(-1, 1, p.samples)]*2)
+    r = np.hypot(x, y)
+    keep = (r >= p.inner-1e-12) & (r <= p.outer+1e-12)
+    if not keep.any():
+        raise ValueError('环内无采样点，请提高光源采样数')
+    return np.column_stack((x[keep], y[keep]))
+
+
+def jones(angle, phase):
+    """Ideal polarizer J = e e†, angles in degrees."""
+    a = np.deg2rad(angle)
+    e = np.array([np.cos(a), np.sin(a)*np.exp(1j*np.deg2rad(phase))])
+    return np.outer(e, e.conj())
+
+
+def rotate(u, v, c, e):
+    # Rotate the transverse Jones state onto each ray's tangent plane.
+    d = (u*e[0]+v*e[1])/(1+c)
+    return np.array([e[0]-u*d, e[1]-v*d, -(1+c)*d])
+
+
+def spectrum(p, fx, fy):
+    w, h = p.width/p.reduction, p.height/p.reduction
+    t = fx*w*(1+1/p.ratio)
+    # Centered finite array factor, including its removable singularities.
+    k = np.rint(t)
+    array = p.lines*np.sinc(p.lines*(t-k))/np.sinc(t-k)
+    array *= np.cos(np.pi*(p.lines-1)*k)
+    return w*h*np.sinc(w*fx)*np.sinc(h*fy)*array/(p.pixels*p.step)**2
+
+
+def simulate(p=Settings()):
+    p.validate()
+    points = source(p)
+    e = np.linalg.eigh(jones(p.angle, p.phase))[1][:, -1]
+    n = p.pixels
+    radius = n*p.step*p.na/p.wavelength
+    b = int(np.floor(2*radius))
+    # Intensity bandwidth is twice the pupil radius. Accumulate on a
+    # compact alias-free grid, then Fourier interpolate to output pixels.
+    m = next_fast_len(2*b+1)
+    if len(points)*m*m > 45_000_000:
+        raise ValueError('计算量过大，请减少光源采样数或视场')
+    total = np.zeros((m, m))
+    clear = 0.
+    f = np.arange(-b, b+1)
+    freq = f/(n*p.step)
+    mask = spectrum(p, freq[None, :], freq[:, None])
+    grid = np.zeros((3, m, m), complex)
+    for sx, sy in points:
+        x, y = f/radius+sx, f/radius+sy
+        iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
+        a, d = x[ix], y[iy]
+        r2 = a*a+d*d
+        u, v = a*p.na/p.nw, d*p.na/p.nw
+        cw = np.sqrt(1-u*u-v*v)
+        cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
+        theta = np.deg2rad(p.axis)
+        z = np.sqrt(8)*(3*r2-2)*(a*np.cos(theta)+d*np.sin(theta))
+        waves = p.coma*z+p.focus*p.nw*(cw-1)/p.wavelength
+        pupil = np.sqrt(cm/cw)*np.exp(2j*np.pi*waves)
+        grid.fill(0)
+        grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
+        field = ifft2(grid, norm='forward')
+        total += np.sum(abs(field)**2, axis=0)
+        clear += (cm/cw)[(ix == b) & (iy == b)].item()
+    coeff = fft2(total/clear, norm='forward')
+    out = np.zeros((n, n), complex)
+    idx = np.ix_(f, f)
+    out[idx] = coeff[idx]
+    return np.maximum(0, np.fft.fftshift(ifft2(out, norm='forward').real))
