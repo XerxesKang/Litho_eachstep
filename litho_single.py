@@ -17,7 +17,8 @@ class Settings:
     nm: float = 1
     nw: float = 1
     reduction: float = 4
-    width: float = 1600
+    width: float = 400
+    length_mode: str = "full"
     height: float = 8000
     lines: int = 3
     ratio: float = 1
@@ -45,12 +46,18 @@ class Settings:
 
     zernike: tuple[float, ...] | list[float] = (0.,)*6 + (.02,) + (0.,)*30
 
+    @property
+    def line_length(self):
+        if self.pattern == 'lines' and self.length_mode == 'full':
+            return self.step*self.pixels*self.reduction
+        return self.height
+
     def validate(self):
         if (not isinstance(self.zernike, (list, tuple)) or len(self.zernike) != 37
                 or any(type(c) not in (int, float) or not abs(c) <= 1e7
                        for c in self.zernike)):
             raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
-        choices = dict(illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
+        choices = dict(length_mode=('full', 'fixed'), illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
                        pattern=('line','lines','hole','holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
@@ -87,7 +94,7 @@ class Settings:
                 span += max((self.lines-1)*self.pitch_x, (self.rows-1)*self.pitch_y)
         else:
             count = self.lines if self.pattern == 'lines' else 1
-            span = max(self.height, self.width*(count+(count-1)/self.ratio))
+            span = max(self.line_length, self.width*(count+(count-1)/self.ratio))
         if span > self.step*self.pixels*self.reduction:
             raise ValueError('图案超过视场，请增加采样数或像素间距')
         if self.step >= self.wavelength/(4*self.na):
@@ -207,7 +214,7 @@ def spectrum(p, fx, fy):
     else:
         if p.pattern == 'lines' and p.direction == 'y':
             fx, fy = fy, fx
-        w, h = p.width/p.reduction, p.height/p.reduction
+        w, h = p.width/p.reduction, p.line_length/p.reduction
         area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
         if p.pattern == 'lines':
             area *= array_factor(fx*w*(1+1/p.ratio), p.lines)
@@ -342,9 +349,16 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <aside><nav id="views">
 <button data-view="image" aria-pressed="true">空间像</button>
 <button data-view="illum">光源与偏振</button>
+<button data-view="maskView">掩模图案</button>
 <button data-view="objective">物镜光瞳</button>
 </nav>
 <div id="msg" role="status"></div>
+<article id="maskView" hidden>
+<section><h2>掩模面 · 二值透过率</h2><select id="maskZoom" aria-label="掩模放大倍率">
+<option value="1">全视场</option><option value="2">中心 2×</option><option value="4">中心 4×</option>
+<option value="8">中心 8×</option><option value="16">中心 16×</option></select></section>
+<p id="maskSize"></p><canvas class="optic" id="maskCanvas" width="1000" height="1000"></canvas>
+<section><small id="maskSpan"></small><small>白色透光 · 深色遮光</small></section></article>
 <article id="illum" hidden>
 <section><h2>光源采样 · 偏振方向</h2><output id="polname"></output></section>
 <canvas id="rays" class="optic" width="1000" height="1000"></canvas>
@@ -395,6 +409,7 @@ field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <option value="txt">导入 TXT</option></select></label>
 <label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
 <option value="dark">暗条纹 / 暗孔</option></select></label>
+<label>长度模式<select name="length_mode"><option value="full">铺满视场</option><option value="fixed">指定长度</option></select></label>
 <label>密集线排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
 <label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
@@ -468,7 +483,7 @@ $('zfile').onchange=async()=>{
 countTerms();
 function syncFields(){
  const mode=field('pattern').value;
- const active={line:['width','height'],lines:['width','height','lines','ratio','direction'],
+ const active={line:['width','height'],lines:['width','height','lines','ratio','direction','length_mode'],
  hole:['diameter'],holes:['diameter','lines','rows','pitch_x','pitch_y'],txt:['cell','file']};
  function show(input,visible){
   input.parentNode.hidden=!visible;
@@ -480,6 +495,7 @@ function syncFields(){
  for(const k of ['outer','samples'])show(field(k),light!=='txt');
  field('outer').parentNode.firstChild.data=light==='disk'?'半径 σ':'外 σ';
  for(const k of Object.values(active).flat())show(field(k),active[mode].includes(k));
+ if(mode==='lines')show(field('height'),field('length_mode').value==='fixed');
  field('lines').parentNode.firstChild.data=mode==='holes'?'孔列数':'条纹数';
  for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
 }
@@ -570,6 +586,54 @@ function pupilChart(key,values,palette,unit){
    '('+(x/128).toFixed(3)+', '+(y/128).toFixed(3)+') · '+values[(128-y)*257+128+x].toPrecision(6)+unit;
  };
 }
+function drawMask(){
+ if(!p)return;
+ const canvas=$('maskCanvas'),g=canvas.getContext('2d');
+ const full=p.pixels*p.step*p.reduction, span=full/Number($('maskZoom').value);
+ const bright=p.tone==='bright', dark='#102737', light='#fff';
+ const fg=bright?light:dark,bg=bright?dark:light;
+ g.save();
+ g.clearRect(0,0,1000,1000);
+ g.fillStyle='#355067';g.font='25px system-ui';
+ for(let i=0;i<=4;i++){
+  const pos=120+i*190,um=(i-2)*span/4000;
+  g.textAlign='center';g.fillText(+um.toPrecision(4),pos,920);
+  g.textAlign='right';g.fillText(-um.toPrecision(4),108,pos+8);
+ }
+ g.textAlign='center';g.fillText('X (µm)',500,968);g.fillText('Y (µm)',120,78);
+ g.strokeStyle='#91a8b6';g.lineWidth=3;g.strokeRect(120,120,760,760);
+ g.beginPath();g.rect(120,120,760,760);g.clip();
+ g.fillStyle=bg;g.fillRect(120,120,760,760);
+ g.translate(500,500);g.scale(760/span,760/span);g.fillStyle=fg;
+ let detail='';
+ if(p.pattern==='txt'){
+  const rows=p.txt.split(/\r\n?|\n/).map(row=>row.split('#')[0].replace(/[\s,]/g,'')).filter(Boolean);
+  const tmp=document.createElement('canvas');tmp.width=rows[0].length;tmp.height=rows.length;
+  const ctx=tmp.getContext('2d');ctx.fillStyle=fg;
+  rows.forEach((row,y)=>[...row].forEach((v,x)=>{if(v==='1')ctx.fillRect(x,y,1,1)}));
+  const w=tmp.width*p.cell,h=tmp.height*p.cell;
+  g.imageSmoothingEnabled=false;g.drawImage(tmp,-w/2,-h/2,w,h);
+  detail=tmp.width+' × '+tmp.height+' · 单元 '+p.cell+' nm';
+ }else if(p.pattern.startsWith('hole')){
+  const nx=p.lines||1,ny=p.rows||1;
+  for(let i=0;i<nx;i++)for(let j=0;j<ny;j++){
+   g.beginPath();g.arc((i-(nx-1)/2)*(p.pitch_x||0),(j-(ny-1)/2)*(p.pitch_y||0),p.diameter/2,0,2*Math.PI);g.fill();
+  }
+  detail='孔径 '+p.diameter+' nm';
+ }else{
+  const n=p.lines||1,h=p.length_mode==='full'?full:p.height;
+  if(p.direction==='y')g.rotate(Math.PI/2);
+  for(let i=0;i<n;i++){
+   const x=(i-(n-1)/2)*p.width*(1+1/(p.ratio||1));
+   g.fillRect(x-p.width/2,-h/2,p.width,h);
+  }
+  detail='线宽 '+p.width+' nm · 长度 '+h+' nm · 晶圆侧几何线宽 '+(p.width/p.reduction).toFixed(2)+' nm';
+ }
+ g.restore();
+ $('maskSize').textContent=detail;
+ $('maskSpan').textContent='掩模视场 '+span/1000+' µm · 对应晶圆视场 '+(span/p.reduction/1000).toFixed(3)+' µm';
+}
+$('maskZoom').onchange=drawMask;
 function drawOptics(values){
  const size=257*257;
  sourceChart(values.subarray(2*size));
@@ -650,7 +714,7 @@ $('form').onsubmit=async e=>{
   const optics=await fetch('/optics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
   if(!optics.ok)throw Error((await optics.json()).error);
   const charts=new Float32Array(await optics.arrayBuffer());
-  const buf=await res.arrayBuffer();data=new Float32Array(buf,4);p=params;render();drawOptics(charts);
+  const buf=await res.arrayBuffer();data=new Float32Array(buf,4);p=params;render();drawOptics(charts);drawMask();
   $('msg').textContent=p.pixels+' × '+p.pixels+' px　·　'+new DataView(buf).getUint32(0,true)+' 个光源点　·　全透强度 = 1';
   $('save').disabled=false;
  }catch(err){$('msg').className='bad';$('msg').textContent=err.message+(bitmap?'（保留上次结果）':'')}
@@ -701,8 +765,8 @@ import numpy as np
 
 
 class Imaging(unittest.TestCase):
-    def test_default(self):
-        a = simulate()
+    def test_fixed_length_lines(self):
+        a = simulate(Settings(width=1600, length_mode="fixed"))
         self.assertEqual(a.shape, (512, 512))
         self.assertEqual(len(source(Settings())), 492)
         self.assertTrue(np.all(a[256, [216, 256, 296]] > .75))
@@ -720,7 +784,7 @@ class Imaging(unittest.TestCase):
         np.testing.assert_allclose(simulate(p), 1, atol=1e-12)
 
     def test_full_fft(self):
-        p = Settings(pixels=129, samples=9, focus=120)
+        p = Settings(width=1600, length_mode="fixed", pixels=129, samples=9, focus=120)
         f = np.fft.fftfreq(p.pixels, p.step)
         x, y = np.meshgrid(f, f)
         mask = (400*2000/(p.pixels*p.step)**2 * np.sinc(400*x)
@@ -748,7 +812,7 @@ class Imaging(unittest.TestCase):
     def test_txt_rectangle(self):
         for tone in ('bright', 'dark'):
             p = dict(samples=9, pixels=128, tone=tone)
-            expected = simulate(Settings(pattern='line', **p))
+            expected = simulate(Settings(pattern='line', width=1600, **p))
             actual = simulate(Settings(pattern='txt', cell=1600, txt='1\n'*5, **p))
             np.testing.assert_allclose(actual, expected, atol=1e-12)
 
@@ -821,6 +885,14 @@ class Imaging(unittest.TestCase):
         x = simulate(Settings(**opts, direction='x', polarization='x'))
         y = simulate(Settings(**opts, direction='y', polarization='y'))
         np.testing.assert_allclose(x.T, y, atol=1e-12)
+
+    def test_full_length_default(self):
+        p = Settings()
+        self.assertEqual((p.width, p.direction, p.line_length), (400, 'x', 40960))
+        self.assertEqual(Settings(pixels=128, step=25, reduction=5).line_length, 16000)
+        image = simulate(p)
+        np.testing.assert_allclose(image, np.broadcast_to(image[0], image.shape), atol=1e-12)
+        self.assertAlmostEqual(image.max(), .26361304)
 
 
 if __name__ == "__main__":

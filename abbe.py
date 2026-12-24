@@ -12,7 +12,8 @@ class Settings:
     nm: float = 1
     nw: float = 1
     reduction: float = 4
-    width: float = 1600
+    width: float = 400
+    length_mode: str = "full"
     height: float = 8000
     lines: int = 3
     ratio: float = 1
@@ -40,12 +41,18 @@ class Settings:
 
     zernike: tuple[float, ...] | list[float] = (0.,)*6 + (.02,) + (0.,)*30
 
+    @property
+    def line_length(self):
+        if self.pattern == 'lines' and self.length_mode == 'full':
+            return self.step*self.pixels*self.reduction
+        return self.height
+
     def validate(self):
         if (not isinstance(self.zernike, (list, tuple)) or len(self.zernike) != 37
                 or any(type(c) not in (int, float) or not abs(c) <= 1e7
                        for c in self.zernike)):
             raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
-        choices = dict(illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
+        choices = dict(length_mode=('full', 'fixed'), illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
                        pattern=('line','lines','hole','holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
@@ -82,7 +89,7 @@ class Settings:
                 span += max((self.lines-1)*self.pitch_x, (self.rows-1)*self.pitch_y)
         else:
             count = self.lines if self.pattern == 'lines' else 1
-            span = max(self.height, self.width*(count+(count-1)/self.ratio))
+            span = max(self.line_length, self.width*(count+(count-1)/self.ratio))
         if span > self.step*self.pixels*self.reduction:
             raise ValueError('图案超过视场，请增加采样数或像素间距')
         if self.step >= self.wavelength/(4*self.na):
@@ -202,7 +209,7 @@ def spectrum(p, fx, fy):
     else:
         if p.pattern == 'lines' and p.direction == 'y':
             fx, fy = fy, fx
-        w, h = p.width/p.reduction, p.height/p.reduction
+        w, h = p.width/p.reduction, p.line_length/p.reduction
         area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
         if p.pattern == 'lines':
             area *= array_factor(fx*w*(1+1/p.ratio), p.lines)

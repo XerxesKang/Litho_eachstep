@@ -4,8 +4,8 @@ from abbe import Settings, source, simulate, jones, rotate
 
 
 class Imaging(unittest.TestCase):
-    def test_default(self):
-        a = simulate()
+    def test_fixed_length_lines(self):
+        a = simulate(Settings(width=1600, length_mode="fixed"))
         self.assertEqual(a.shape, (512, 512))
         self.assertEqual(len(source(Settings())), 492)
         self.assertTrue(np.all(a[256, [216, 256, 296]] > .75))
@@ -23,7 +23,7 @@ class Imaging(unittest.TestCase):
         np.testing.assert_allclose(simulate(p), 1, atol=1e-12)
 
     def test_full_fft(self):
-        p = Settings(pixels=129, samples=9, focus=120)
+        p = Settings(width=1600, length_mode="fixed", pixels=129, samples=9, focus=120)
         f = np.fft.fftfreq(p.pixels, p.step)
         x, y = np.meshgrid(f, f)
         mask = (400*2000/(p.pixels*p.step)**2 * np.sinc(400*x)
@@ -51,7 +51,7 @@ class Imaging(unittest.TestCase):
     def test_txt_rectangle(self):
         for tone in ('bright', 'dark'):
             p = dict(samples=9, pixels=128, tone=tone)
-            expected = simulate(Settings(pattern='line', **p))
+            expected = simulate(Settings(pattern='line', width=1600, **p))
             actual = simulate(Settings(pattern='txt', cell=1600, txt='1\n'*5, **p))
             np.testing.assert_allclose(actual, expected, atol=1e-12)
 
@@ -129,3 +129,11 @@ class Imaging(unittest.TestCase):
         x = simulate(Settings(**opts, direction='x', polarization='x'))
         y = simulate(Settings(**opts, direction='y', polarization='y'))
         np.testing.assert_allclose(x.T, y, atol=1e-12)
+
+    def test_full_length_default(self):
+        p = Settings()
+        self.assertEqual((p.width, p.direction, p.line_length), (400, 'x', 40960))
+        self.assertEqual(Settings(pixels=128, step=25, reduction=5).line_length, 16000)
+        image = simulate(p)
+        np.testing.assert_allclose(image, np.broadcast_to(image[0], image.shape), atol=1e-12)
+        self.assertAlmostEqual(image.max(), .26361304)
