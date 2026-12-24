@@ -179,8 +179,8 @@ def parse_txt(text):
             raise ValueError('TXT 仅支持 0 和 1')
         if rows and len(fields) != len(rows[0]):
             raise ValueError('TXT 各行列数应相同')
-        if len(fields) > 512 or len(rows) >= 512:
-            raise ValueError('TXT 最大 512 × 512')
+        if len(fields) > 1024 or len(rows) >= 1024:
+            raise ValueError('TXT 最大 1024 × 1024')
         rows.append(fields)
     if not rows:
         raise ValueError('请选择非空的 TXT 掩模')
@@ -419,7 +419,10 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
         raise ValueError('未知数据类型')
 
     buf = BytesIO()
-    if kind == 'mask' and fmt in ('csv', 'txt', 'mesh'):
+    if kind == 'mask' and fmt == 'txt':
+        # Plain ASCII digits, no BOM or headers. Use the same bytes in ZIP.
+        np.savetxt(buf, values, fmt='%d', delimiter=' ', newline='\r\n', encoding='ascii')
+    elif kind == 'mask' and fmt in ('csv', 'mesh'):
         np.savetxt(buf, values, fmt='%d', delimiter=',' if fmt == 'csv' else '\t')
     elif fmt in ('txt', 'mesh', 'mat'):
         if not grid:

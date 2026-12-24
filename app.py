@@ -27,12 +27,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             size = int(self.headers.get('Content-Length', 0))
-            if not 0 < size <= 2097152:
+            if not 0 < size <= 8388608:
                 raise ValueError('请求长度无效')
             body = json.loads(self.rfile.read(size))
             if self.path == '/export':
                 payload = export_data(Settings(**body['params']), body['kind'], body['fmt'])
-                return self.reply(payload, 'application/octet-stream')
+                mime = 'application/octet-stream'
+                if body['kind'] == 'all':
+                    mime = 'application/zip'
+                elif body['fmt'] == 'txt':
+                    mime = 'text/plain; charset=utf-8'
+                return self.reply(payload, mime)
             p = Settings(**body)
             if self.path == '/optics':
                 maps, rays = optics(p)

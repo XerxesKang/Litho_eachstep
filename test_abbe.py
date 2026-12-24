@@ -243,5 +243,19 @@ class Imaging(unittest.TestCase):
             np.testing.assert_array_equal(mat, expected)
             for fmt in ('txt', 'csv', 'mesh'):
                 raw = export_data(p, 'mask', fmt)
-                self.assertFalse(set(raw)-set(b'01,\t\n'))
+                self.assertFalse(set(raw)-set(b'01 ,\t\r\n'))
                 np.testing.assert_array_equal(np.loadtxt(BytesIO(raw), delimiter=',' if fmt == 'csv' else None), expected)
+
+    def test_mask_text_roundtrip(self):
+        from abbe import export_data, parse_txt
+        from io import BytesIO
+        from zipfile import ZipFile
+        for n in (512, 1024):
+            p = Settings(pixels=n)
+            raw = export_data(p, 'mask', 'txt')
+            self.assertEqual(set(raw), set(b'01 \r\n'))
+            self.assertEqual(raw.count(b'\r\n'), n)
+            self.assertEqual(parse_txt(raw.decode('ascii')).shape, (n, n))
+            if n == 512:
+                with ZipFile(BytesIO(export_data(p, 'all', 'txt'))) as archive:
+                    self.assertEqual(archive.read('mask.txt'), raw)

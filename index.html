@@ -114,7 +114,7 @@ field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <small id="denseNote" style="grid-column:1/-1">按周期铺满掩模，边缘裁切。设置数量请选择“自定义”。</small>
 <label>长度模式<select name="length_mode"><option value="full">铺满视场</option><option value="fixed">指定长度</option></select></label>
 <label>条纹排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
-<label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
+<label style="grid-column:1/-1">UTF-8 TXT，≤ 3 MiB，最大 1024 × 1024。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
 <label>光源偏振<select name="polarization">
@@ -185,15 +185,23 @@ $('zfile').onchange=async()=>{
 };
 countTerms();
 field('step').parentNode.insertAdjacentHTML('afterend',`
-<label>CD_ideal (nm) · 只读
-<input id="CD_ideal" readonly style="background:#e5f4f1;color:#09665e;font-weight:700"></label>`);
-function updateCD(){
+<label>CD_ideal (nm)
+<input id="CD_ideal" type="number" required min="0.0000000000001" step="any" style="background:#e5f4f1;color:#09665e;font-weight:700"></label>`);
+function updateCD(event){
  const mode=field('pattern').value==='custom'?$('shape').value:field('pattern').value;
- const size=field(mode.includes('hole')?'diameter':'width').valueAsNumber;
+ const size=field(mode.includes('hole')?'diameter':'width');
  const reduction=field('reduction').valueAsNumber;
  const cd=$('CD_ideal');
- cd.title=mode==='txt'?'矩阵没有唯一标称尺寸':(mode.includes('hole')?'孔径':'线宽')+' ÷ 缩小倍率';
- cd.value=mode==='txt'?'不适用':size>0&&reduction>0?String(Number((size/reduction).toPrecision(10))):'—';
+ cd.disabled=mode==='txt';
+ cd.placeholder=cd.disabled?'不适用':'';
+ cd.title=cd.disabled?'矩阵没有唯一标称尺寸':'修改 CD 将同步更新掩模'+(mode.includes('hole')?'孔径':'线宽');
+ if(event?.target===cd){
+  if(cd.valueAsNumber>0 && reduction>0)
+   size.value=Number((cd.valueAsNumber*reduction).toPrecision(14));
+  return;
+ }
+ cd.value=!cd.disabled && size.valueAsNumber>0 && reduction>0
+  ?Number((size.valueAsNumber/reduction).toPrecision(14)):'';
 }
 form.addEventListener('input',updateCD);
 function syncFields(){
@@ -218,7 +226,7 @@ function syncFields(){
  field('lines').parentNode.firstChild.data=mode==='custom_holes'?'孔列数':'条纹数';
  for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
 }
-form.onchange=syncFields;
+form.onchange=e=>{if(e.target!==$('CD_ideal'))syncFields()};
 syncFields();
 for(const btn of $('views').children){
  btn.onclick=()=>{
@@ -482,7 +490,7 @@ $('form').onsubmit=async e=>{
   }
   if(params.pattern==='txt'){
    const file=$('file').files[0];
-   if(file.size>1048576)throw Error('TXT 文件不能超过 1 MiB');
+   if(file.size>3145728)throw Error('TXT 文件不能超过 3 MiB');
    params.txt=await file.text();
   }
   const res=await fetch('/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});

@@ -184,8 +184,8 @@ def parse_txt(text):
             raise ValueError('TXT 仅支持 0 和 1')
         if rows and len(fields) != len(rows[0]):
             raise ValueError('TXT 各行列数应相同')
-        if len(fields) > 512 or len(rows) >= 512:
-            raise ValueError('TXT 最大 512 × 512')
+        if len(fields) > 1024 or len(rows) >= 1024:
+            raise ValueError('TXT 最大 1024 × 1024')
         rows.append(fields)
     if not rows:
         raise ValueError('请选择非空的 TXT 掩模')
@@ -424,7 +424,10 @@ def encode_dataset(p, kind, fmt, image=None, charts=None):
         raise ValueError('未知数据类型')
 
     buf = BytesIO()
-    if kind == 'mask' and fmt in ('csv', 'txt', 'mesh'):
+    if kind == 'mask' and fmt == 'txt':
+        # Plain ASCII digits, no BOM or headers. Use the same bytes in ZIP.
+        np.savetxt(buf, values, fmt='%d', delimiter=' ', newline='\r\n', encoding='ascii')
+    elif kind == 'mask' and fmt in ('csv', 'mesh'):
         np.savetxt(buf, values, fmt='%d', delimiter=',' if fmt == 'csv' else '\t')
     elif fmt in ('txt', 'mesh', 'mat'):
         if not grid:
@@ -568,7 +571,7 @@ field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <small id="denseNote" style="grid-column:1/-1">按周期铺满掩模，边缘裁切。设置数量请选择“自定义”。</small>
 <label>长度模式<select name="length_mode"><option value="full">铺满视场</option><option value="fixed">指定长度</option></select></label>
 <label>条纹排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
-<label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
+<label style="grid-column:1/-1">UTF-8 TXT，≤ 3 MiB，最大 1024 × 1024。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
 <label>光源偏振<select name="polarization">
@@ -639,15 +642,23 @@ $('zfile').onchange=async()=>{
 };
 countTerms();
 field('step').parentNode.insertAdjacentHTML('afterend',`
-<label>CD_ideal (nm) · 只读
-<input id="CD_ideal" readonly style="background:#e5f4f1;color:#09665e;font-weight:700"></label>`);
-function updateCD(){
+<label>CD_ideal (nm)
+<input id="CD_ideal" type="number" required min="0.0000000000001" step="any" style="background:#e5f4f1;color:#09665e;font-weight:700"></label>`);
+function updateCD(event){
  const mode=field('pattern').value==='custom'?$('shape').value:field('pattern').value;
- const size=field(mode.includes('hole')?'diameter':'width').valueAsNumber;
+ const size=field(mode.includes('hole')?'diameter':'width');
  const reduction=field('reduction').valueAsNumber;
  const cd=$('CD_ideal');
- cd.title=mode==='txt'?'矩阵没有唯一标称尺寸':(mode.includes('hole')?'孔径':'线宽')+' ÷ 缩小倍率';
- cd.value=mode==='txt'?'不适用':size>0&&reduction>0?String(Number((size/reduction).toPrecision(10))):'—';
+ cd.disabled=mode==='txt';
+ cd.placeholder=cd.disabled?'不适用':'';
+ cd.title=cd.disabled?'矩阵没有唯一标称尺寸':'修改 CD 将同步更新掩模'+(mode.includes('hole')?'孔径':'线宽');
+ if(event?.target===cd){
+  if(cd.valueAsNumber>0 && reduction>0)
+   size.value=Number((cd.valueAsNumber*reduction).toPrecision(14));
+  return;
+ }
+ cd.value=!cd.disabled && size.valueAsNumber>0 && reduction>0
+  ?Number((size.valueAsNumber/reduction).toPrecision(14)):'';
 }
 form.addEventListener('input',updateCD);
 function syncFields(){
@@ -672,7 +683,7 @@ function syncFields(){
  field('lines').parentNode.firstChild.data=mode==='custom_holes'?'孔列数':'条纹数';
  for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
 }
-form.onchange=syncFields;
+form.onchange=e=>{if(e.target!==$('CD_ideal'))syncFields()};
 syncFields();
 for(const btn of $('views').children){
  btn.onclick=()=>{
@@ -936,7 +947,7 @@ $('form').onsubmit=async e=>{
   }
   if(params.pattern==='txt'){
    const file=$('file').files[0];
-   if(file.size>1048576)throw Error('TXT 文件不能超过 1 MiB');
+   if(file.size>3145728)throw Error('TXT 文件不能超过 3 MiB');
    params.txt=await file.text();
   }
   const res=await fetch('/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
@@ -978,12 +989,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             size = int(self.headers.get('Content-Length', 0))
-            if not 0 < size <= 2097152:
+            if not 0 < size <= 8388608:
                 raise ValueError('请求长度无效')
             body = json.loads(self.rfile.read(size))
             if self.path == '/export':
                 payload = export_data(Settings(**body['params']), body['kind'], body['fmt'])
-                return self.reply(payload, 'application/octet-stream')
+                mime = 'application/octet-stream'
+                if body['kind'] == 'all':
+                    mime = 'application/zip'
+                elif body['fmt'] == 'txt':
+                    mime = 'text/plain; charset=utf-8'
+                return self.reply(payload, mime)
             p = Settings(**body)
             if self.path == '/optics':
                 maps, rays = optics(p)
@@ -1230,8 +1246,21 @@ class Imaging(unittest.TestCase):
             np.testing.assert_array_equal(mat, expected)
             for fmt in ('txt', 'csv', 'mesh'):
                 raw = export_data(p, 'mask', fmt)
-                self.assertFalse(set(raw)-set(b'01,\t\n'))
+                self.assertFalse(set(raw)-set(b'01 ,\t\r\n'))
                 np.testing.assert_array_equal(np.loadtxt(BytesIO(raw), delimiter=',' if fmt == 'csv' else None), expected)
+
+    def test_mask_text_roundtrip(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+        for n in (512, 1024):
+            p = Settings(pixels=n)
+            raw = export_data(p, 'mask', 'txt')
+            self.assertEqual(set(raw), set(b'01 \r\n'))
+            self.assertEqual(raw.count(b'\r\n'), n)
+            self.assertEqual(parse_txt(raw.decode('ascii')).shape, (n, n))
+            if n == 512:
+                with ZipFile(BytesIO(export_data(p, 'all', 'txt'))) as archive:
+                    self.assertEqual(archive.read('mask.txt'), raw)
 
 
 if __name__ == "__main__":
