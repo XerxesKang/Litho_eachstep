@@ -99,3 +99,14 @@ class Imaging(unittest.TestCase):
         for invalid in (z[:-1], [float('nan')]*37):
             with self.assertRaises(ValueError):
                 Settings(zernike=invalid).validate()
+
+    def test_optics(self):
+        from abbe import optics
+        (phase, rc), rays = optics(Settings(polarization='s'))
+        self.assertEqual(rays.shape, (492, 6))
+        np.testing.assert_allclose(rays[:, 0]*rays[:, 2]+rays[:, 1]*rays[:, 4], 0, atol=1e-14)
+        self.assertTrue(np.isnan(rc[0, 0]))
+        self.assertEqual(rc[128, 128], 1)
+        self.assertAlmostEqual(rc[0, 128], ((1-.225**2)/(1-.9**2))**.25)
+        self.assertAlmostEqual(phase[128, -1], 2*np.pi*.02*np.sqrt(8))
+        self.assertAlmostEqual(phase[128, 0], -phase[128, -1])

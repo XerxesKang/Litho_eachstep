@@ -192,6 +192,31 @@ def wavefront(x, y, coefficients):
     return waves
 
 
+def pupil_terms(p, a, d):
+    """Direction cosines, unwrapped phase in radians and amplitude RC."""
+    r2 = a*a+d*d
+    u, v = a*p.na/p.nw, d*p.na/p.nw
+    cw = np.sqrt(1-u*u-v*v)
+    cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
+    waves = wavefront(a, d, p.zernike) + p.focus*p.nw*(cw-1)/p.wavelength
+    return u, v, cw, 2*np.pi*waves, np.sqrt(cm/cw)
+
+
+def optics(p):
+    """Two north-up maps and rows of sx, sy, Re Ex, Im Ex, Re Ey, Im Ey."""
+    p.validate()
+    f = np.linspace(-1, 1, 257)
+    x, y = np.meshgrid(f, f[::-1])
+    inside = x*x+y*y <= 1
+    maps = np.full((2, len(f), len(f)), np.nan)
+    maps[:, inside] = pupil_terms(p, x[inside], y[inside])[-2:]
+    rays = []
+    for sx, sy in source(p):
+        ex, ey = polarization(p, sx, sy)
+        rays.append([sx, sy, ex.real, ex.imag, ey.real, ey.imag])
+    return maps, np.asarray(rays)
+
+
 def simulate(p=Settings()):
     p.validate()
     points = source(p)
@@ -214,17 +239,13 @@ def simulate(p=Settings()):
         x, y = f/radius+sx, f/radius+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
         a, d = x[ix], y[iy]
-        r2 = a*a+d*d
-        u, v = a*p.na/p.nw, d*p.na/p.nw
-        cw = np.sqrt(1-u*u-v*v)
-        cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
-        waves = wavefront(a, d, p.zernike) + p.focus*p.nw*(cw-1)/p.wavelength
-        pupil = np.sqrt(cm/cw)*np.exp(2j*np.pi*waves)
+        u, v, cw, phase, rc = pupil_terms(p, a, d)
+        pupil = rc*np.exp(1j*phase)
         grid.fill(0)
         grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
         field = ifft2(grid, norm='forward')
         total += np.sum(abs(field)**2, axis=0)
-        clear += (cm/cw)[(ix == b) & (iy == b)].item()
+        clear += rc[(ix == b) & (iy == b)].item()**2
     coeff = fft2(total/clear, norm='forward')
     out = np.zeros((n, n), complex)
     idx = np.ix_(f, f)

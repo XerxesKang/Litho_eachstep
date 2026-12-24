@@ -197,6 +197,31 @@ def wavefront(x, y, coefficients):
     return waves
 
 
+def pupil_terms(p, a, d):
+    """Direction cosines, unwrapped phase in radians and amplitude RC."""
+    r2 = a*a+d*d
+    u, v = a*p.na/p.nw, d*p.na/p.nw
+    cw = np.sqrt(1-u*u-v*v)
+    cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
+    waves = wavefront(a, d, p.zernike) + p.focus*p.nw*(cw-1)/p.wavelength
+    return u, v, cw, 2*np.pi*waves, np.sqrt(cm/cw)
+
+
+def optics(p):
+    """Two north-up maps and rows of sx, sy, Re Ex, Im Ex, Re Ey, Im Ey."""
+    p.validate()
+    f = np.linspace(-1, 1, 257)
+    x, y = np.meshgrid(f, f[::-1])
+    inside = x*x+y*y <= 1
+    maps = np.full((2, len(f), len(f)), np.nan)
+    maps[:, inside] = pupil_terms(p, x[inside], y[inside])[-2:]
+    rays = []
+    for sx, sy in source(p):
+        ex, ey = polarization(p, sx, sy)
+        rays.append([sx, sy, ex.real, ex.imag, ey.real, ey.imag])
+    return maps, np.asarray(rays)
+
+
 def simulate(p=Settings()):
     p.validate()
     points = source(p)
@@ -219,17 +244,13 @@ def simulate(p=Settings()):
         x, y = f/radius+sx, f/radius+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
         a, d = x[ix], y[iy]
-        r2 = a*a+d*d
-        u, v = a*p.na/p.nw, d*p.na/p.nw
-        cw = np.sqrt(1-u*u-v*v)
-        cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
-        waves = wavefront(a, d, p.zernike) + p.focus*p.nw*(cw-1)/p.wavelength
-        pupil = np.sqrt(cm/cw)*np.exp(2j*np.pi*waves)
+        u, v, cw, phase, rc = pupil_terms(p, a, d)
+        pupil = rc*np.exp(1j*phase)
         grid.fill(0)
         grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
         field = ifft2(grid, norm='forward')
         total += np.sum(abs(field)**2, axis=0)
-        clear += (cm/cw)[(ix == b) & (iy == b)].item()
+        clear += rc[(ix == b) & (iy == b)].item()**2
     coeff = fft2(total/clear, norm='forward')
     out = np.zeros((n, n), complex)
     idx = np.ix_(f, f)
@@ -267,20 +288,47 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 #nz{float:right;font-size:11px}#terms{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:310px;overflow:auto}
 #zstatus{display:block;overflow-wrap:anywhere}#aberrations section{margin:10px 0}
+#views{display:flex;gap:6px}#views button{flex:1;font-weight:600}
+#views [aria-pressed=true]{background:#163848;color:white}
+.optic{display:block;width:100%;max-width:650px;margin:auto}
+.pair{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,315px),1fr))}
+.pair h3{text-align:center;font-size:14px}.pair output{display:block;text-align:center}
 </style>
 <header><div class="logo"></div><b>光刻空间像</b><small>VECTOR ABBE</small></header>
 <main><form id="form"><div id="fields"></div>
 <section><button type="reset">恢复默认</button><button id="run">计算空间像</button></section>
 <p><small>亮图案透光，暗图案遮光。线空比 = 线宽 / 间距。尺寸均按掩模侧输入。</small></p></form>
-<aside><article><section><h2>晶圆面 · 相对强度</h2>
+<aside><nav id="views">
+<button data-view="image" aria-pressed="true">空间像</button>
+<button data-view="illum">光源与偏振</button>
+<button data-view="objective">物镜光瞳</button>
+</nav>
+<div id="msg" role="status"></div>
+<article id="illum" hidden>
+<section><h2>光源采样 · 偏振方向</h2><output id="polname"></output></section>
+<canvas id="rays" class="optic" width="1000" height="1000"></canvas>
+<p id="raynote"></p><small>蓝点为实际光源点，橙色箭头表示电场方向。椭圆偏振显示电场轨迹及旋向，采用 exp(−iωt)。</small>
+</article>
+<article id="objective" hidden>
+<section><h2>物镜光瞳</h2><small>归一化半径 ρ ≤ 1 · 257 × 257</small></section>
+<div class="pair">
+<div><h3>相位差 Δφ / rad</h3><canvas id="phaseMap" class="optic" width="1000" height="1000"></canvas>
+<div class="bar" id="phaseBar"></div><output id="phaseVal"></output></div>
+<div><h3>RC 振幅补偿 / 无量纲</h3><canvas id="rcMap" class="optic" width="1000" height="1000"></canvas>
+<div class="bar" id="rcBar"></div><output id="rcVal"></output></div>
+</div>
+<p><small>相位相对理想光瞳，含 Zernike 像差与轴向位移，未按 2π 折返。RC = √(cos θₘ / cos θ𝓌)。移动指针查看局部值。</small></p>
+</article>
+<div id="image">
+<article><section><h2>晶圆面 · 相对强度</h2>
 <select id="zoom" aria-label="视野"><option value="2">中心 2×</option><option value="1">全视场</option><option value="4">中心 4×</option></select>
 <button id="save" disabled>导出 CSV</button></section>
-<div id="msg" role="status"></div>
+
 <canvas id="map" width="800" height="800"></canvas>
 <div class="bar">0<div id="legend"></div><span id="peak"></span></div>
 <section><small id="scale"></small><output id="read"></output></section></article>
 <article><section><h2>中心截线</h2><select id="dir" aria-label="截线"><option value="x">沿 X · Y = 0</option><option value="y">沿 Y · X = 0</option></select></section>
-<canvas id="plot" width="1080" height="270"></canvas></article></aside></main>
+<canvas id="plot" width="1080" height="270"></canvas></article></div></aside></main>
 <script>
 const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
@@ -385,6 +433,96 @@ function syncFields(){
 }
 form.onchange=syncFields;
 syncFields();
+for(const btn of $('views').children){
+ btn.onclick=()=>{
+  for(const tab of $('views').children){
+   $(tab.dataset.view).hidden=tab!==btn;
+   tab.setAttribute('aria-pressed',String(tab===btn));
+  }
+ };
+}
+function axes(canvas,label){
+ const g=canvas.getContext('2d');
+ g.clearRect(0,0,1000,1000);
+ g.strokeStyle='#ccdbe3';g.lineWidth=2;g.fillStyle='#355067';g.font='29px sans-serif';
+ for(let i=0;i<=4;i++){
+  const pos=110+200*i;
+  g.beginPath();g.moveTo(pos,100);g.lineTo(pos,920);g.moveTo(100,pos);g.lineTo(920,pos);g.stroke();
+  g.textAlign='center';g.fillText(i/2-1,pos,956);
+  g.textAlign='right';g.fillText(1-i/2,91,pos+9);
+ }
+ g.textAlign='center';g.fillText(label+'y (1)',110,54);g.fillText(label+'x (1)',510,993);
+ g.strokeStyle='#7995a5';g.beginPath();g.arc(510,510,400,0,2*Math.PI);g.stroke();
+ return g;
+}
+function arrow(g,x,y,a,size){
+ g.save();g.translate(x,y);g.rotate(a);g.fillStyle='#b54809';
+ g.beginPath();g.moveTo(0,0);g.lineTo(-size,-size*.55);g.lineTo(-size,size*.55);g.fill();g.restore();
+}
+function sourceChart(rays){
+ const g=axes($('rays'),'σ'), stride=Math.ceil((p.samples-1)/40);
+ const len=Math.min(37,640*stride/(p.samples-1));
+ let shown=0;
+ for(let i=0;i<rays.length;i+=6){
+  const [sx,sy,ax,bx,ay,by]=rays.subarray(i,i+6);
+  const x=510+400*sx,y=510-400*sy;
+  g.fillStyle='#006da6';g.beginPath();g.arc(x,y,Math.min(4,240/p.samples),0,2*Math.PI);g.fill();
+  const skip=v=>Math.round(v*(p.samples-1)/2)%stride;
+  if(skip(sx)||skip(sy))continue;
+  shown++;
+  g.strokeStyle='#b54809';g.lineWidth=2.6;g.beginPath();
+  if(Math.abs(ax*by-ay*bx)<1e-6){
+   const a=p.polarization!=='custom'?Math.atan2(-ay,ax):.5*Math.atan2(-2*(ax*ay+bx*by),ax*ax+bx*bx-ay*ay-by*by);
+   const dx=len*Math.cos(a)/2,dy=len*Math.sin(a)/2;
+   g.moveTo(x-dx,y-dy);g.lineTo(x+dx,y+dy);g.stroke();
+   arrow(g,x+dx,y+dy,a,Math.min(8,len*.42));
+  }else{
+   for(let j=0;j<=40;j++){
+    const t=j*Math.PI/20,c=len*.6*Math.cos(t),s=len*.6*Math.sin(t);
+    g.lineTo(x+c*ax+s*bx,y-c*ay-s*by);
+   }
+   g.stroke();arrow(g,x+len*.6*ax,y-len*.6*ay,Math.atan2(-by,bx),6);
+  }
+ }
+ $('polname').textContent=field('polarization').selectedOptions[0].text;
+ $('raynote').textContent=rays.length/6+' 个光源点 · '+shown+' 个偏振标记 · σ 为无量纲归一化坐标';
+}
+function pupilChart(key,values,palette,unit){
+ const canvas=$(key+'Map'),g=axes(canvas,'q');
+ const tmp=document.createElement('canvas');tmp.width=tmp.height=257;
+ const ctx=tmp.getContext('2d'),im=ctx.createImageData(257,257);
+ let lo=Infinity,hi=-Infinity;
+ for(const v of values)if(Number.isFinite(v)){lo=Math.min(lo,v);hi=Math.max(hi,v)}
+ const rgb=palette.map(hex=>hex.slice(1).match(/../g).map(s=>parseInt(s,16)));
+ values.forEach((v,i)=>{
+  if(!Number.isFinite(v))return;
+  const t=hi===lo?1:2*(v-lo)/(hi-lo),j=Math.min(1,Math.floor(t));
+  for(let k=0;k<3;k++)im.data[4*i+k]=rgb[j][k]*(1-t+j)+rgb[j+1][k]*(t-j);
+  im.data[4*i+3]=255;
+ });
+ ctx.putImageData(im,0,0);g.drawImage(tmp,108.4375,108.4375,803.125,803.125);
+ const bar=$(key+'Bar');
+ bar.replaceChildren();
+ const grad=document.createElement('div');
+ grad.style.cssText='height:10px;flex:1;border-radius:6px;background:'+
+  (lo===hi?palette[1]:'linear-gradient(90deg,'+palette.join(',')+')');
+ bar.append(lo.toPrecision(5),grad,hi.toPrecision(5));
+ const out=$(key+'Val');
+ out.textContent='中心 '+values[33024].toPrecision(6)+unit;
+ canvas.onpointermove=e=>{
+  const rect=canvas.getBoundingClientRect();
+  const coord=v=>Math.round((1000*v-510)*128/400);
+  const x=coord((e.clientX-rect.left)/rect.width),y=-coord((e.clientY-rect.top)/rect.height);
+  out.textContent=x*x+y*y>128**2?'光瞳外':
+   '('+(x/128).toFixed(3)+', '+(y/128).toFixed(3)+') · '+values[(128-y)*257+128+x].toPrecision(6)+unit;
+ };
+}
+function drawOptics(values){
+ const size=257*257;
+ sourceChart(values.subarray(2*size));
+ pupilChart('phase',values.subarray(0,size),['#21489a','#f3f6f8','#be421e'],' rad');
+ pupilChart('rc',values.subarray(size,2*size),['#112b53','#009e94','#ffdc72'],'');
+}
 let p,data,peak,start,count,bitmap;
 const colors=['081429','1d477f','008f9b','49d9ac','ffe67b','fffde8'].map(s=>s.match(/../g).map(v=>parseInt(v,16)));
 function render(){
@@ -451,7 +589,10 @@ $('form').onsubmit=async e=>{
   }
   const res=await fetch('/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
   if(!res.ok)throw Error((await res.json()).error);
-  const buf=await res.arrayBuffer();data=new Float32Array(buf,4);p=params;render();
+  const optics=await fetch('/optics',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
+  if(!optics.ok)throw Error((await optics.json()).error);
+  const charts=new Float32Array(await optics.arrayBuffer());
+  const buf=await res.arrayBuffer();data=new Float32Array(buf,4);p=params;render();drawOptics(charts);
   $('msg').textContent=p.pixels+' × '+p.pixels+' px　·　'+new DataView(buf).getUint32(0,true)+' 个光源点　·　全透强度 = 1';
   $('save').disabled=false;
  }catch(err){$('msg').className='bad';$('msg').textContent=err.message+(bitmap?'（保留上次结果）':'')}
@@ -479,13 +620,17 @@ class Handler(BaseHTTPRequestHandler):
                    'text/html; charset=utf-8')
 
     def do_POST(self):
-        if self.path != '/simulate' or self.headers.get_content_type() != 'application/json':
+        if self.path not in ('/simulate', '/optics') or self.headers.get_content_type() != 'application/json':
             return self.send_error(400)
         try:
             size = int(self.headers.get('Content-Length', 0))
             if not 0 < size <= 2097152:
                 raise ValueError('请求长度无效')
             p = Settings(**json.loads(self.rfile.read(size)))
+            if self.path == '/optics':
+                maps, rays = optics(p)
+                payload = maps.astype('<f4').tobytes() + rays.astype('<f4').tobytes()
+                return self.reply(payload, 'application/octet-stream')
             result = simulate(p)
         except (TypeError, ValueError, OverflowError) as exc:
             return self.reply(json.dumps({'error': str(exc)}).encode(), status=400)
@@ -589,6 +734,16 @@ class Imaging(unittest.TestCase):
         for invalid in (z[:-1], [float('nan')]*37):
             with self.assertRaises(ValueError):
                 Settings(zernike=invalid).validate()
+
+    def test_optics(self):
+        (phase, rc), rays = optics(Settings(polarization='s'))
+        self.assertEqual(rays.shape, (492, 6))
+        np.testing.assert_allclose(rays[:, 0]*rays[:, 2]+rays[:, 1]*rays[:, 4], 0, atol=1e-14)
+        self.assertTrue(np.isnan(rc[0, 0]))
+        self.assertEqual(rc[128, 128], 1)
+        self.assertAlmostEqual(rc[0, 128], ((1-.225**2)/(1-.9**2))**.25)
+        self.assertAlmostEqual(phase[128, -1], 2*np.pi*.02*np.sqrt(8))
+        self.assertAlmostEqual(phase[128, 0], -phase[128, -1])
 
 
 if __name__ == "__main__":
