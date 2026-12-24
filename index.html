@@ -21,6 +21,10 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 #legend{height:9px;flex:1;border-radius:4px;background:linear-gradient(90deg,#081429,#1d477f,#008f9b,#49d9ac,#ffe67b,#fffde8)}
 .bar{max-width:500px;margin:10px auto;font-size:12px}
 @media(max-width:800px){main{grid-template-columns:1fr}aside{grid-row:1}header small{display:none}}
+#aberrations{background:#eff8f7;padding:12px;margin-bottom:16px;border-radius:8px;font-size:12px}
+summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
+#nz{float:right;font-size:11px}#terms{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:310px;overflow:auto}
+#zstatus{display:block;overflow-wrap:anywhere}#aberrations section{margin:10px 0}
 </style>
 <header><div class="logo"></div><b>光刻空间像</b><small>VECTOR ABBE</small></header>
 <main><form id="form"><div id="fields"></div>
@@ -38,7 +42,7 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 <script>
 const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
- ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'离焦 (nm)',coma:'彗差 (λ RMS)',axis:'彗差方位 (°)'}],
+ ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'晶圆轴向位移 (nm)'}],
  ['二值薄掩模',{width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
  ['环形光源 · Jones 偏振',{inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
  ['晶圆采样',{pixels:'每轴像素数',step:'像素间距 (nm)'}]];
@@ -55,13 +59,76 @@ field('width').parentNode.insertAdjacentHTML('beforebegin',`
 <option value="txt">导入 TXT</option></select></label>
 <label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
 <option value="dark">暗条纹 / 暗孔</option></select></label>
-<label style="grid-column:1/-1">0/1 矩阵 · 最大 512 × 512，首行为顶部
+<label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
 <label>光源偏振<select name="polarization">
 <option value="x">X 线偏振</option><option value="y">Y 线偏振</option>
 <option value="s">S 切向</option><option value="p">P 径向</option>
 <option value="custom">自定义 Jones</option></select></label>`);
+field('focus').closest('fieldset').insertAdjacentHTML('afterend',`
+<details id="aberrations">
+<summary>Fringe Z1–Z37 · λ RMS <span id="nz"></span></summary>
+<p>单位圆 RMS 归一化。正 m 为余弦，负 m 为正弦。Z4 与晶圆位移相位相加。</p>
+<label>导入像差 TXT<input id="zfile" type="file" accept=".txt,text/plain"></label>
+<p>UTF-8，≤ 64 KiB。按 Z1–Z37 顺序每行一个系数，共 37 行；或每行写编号和系数，如 <code>Z7 0.02</code>、<code>8,-0.01</code>。支持空格、制表符、逗号与 # 注释。导入替换全部系数，未列项归零。</p>
+<output id="zstatus" role="status"></output>
+<section><button type="button" id="zero">全部清零</button><button type="button" id="zdefault">恢复 Z7 默认值</button></section>
+<div id="terms"></div></details>`);
+const names=['活塞','X 倾斜','Y 倾斜','离焦','正像散','斜像散','X 彗差','Y 彗差','球差'];
+const terms=__FRINGE__.map(([n,m],i)=>{
+ const label=document.createElement('label');
+ label.textContent='Z'+(i+1)+' · '+(names[i]||('n='+n+' m='+m));
+ const input=document.createElement('input');
+ input.type='number';input.step='any';input.required=true;
+ input.defaultValue=defaults.zernike[i];
+ label.append(input);$('terms').append(label);
+ return input;
+});
+function countTerms(){
+ $('nz').textContent=terms.filter(el=>+el.value!==0).length+' 项非零';
+}
+function setTerms(values,message){
+ terms.forEach((el,i)=>el.value=values[i]);
+ $('zstatus').textContent=message;
+ $('zstatus').style.color='';
+ $('zfile').value='';
+ countTerms();
+}
+$('terms').oninput=()=>{countTerms();$('zstatus').textContent='已手动修改'};
+$('zero').onclick=()=>setTerms(Array(37).fill(0),'已清零');
+$('zdefault').onclick=()=>setTerms(defaults.zernike,'已恢复默认系数');
+function parseZ(text){
+ const lines=text.split(/\r\n?|\n/).map(s=>s.split('#')[0].trim()).filter(Boolean);
+ const values=Array(37).fill(0), seen=new Set();
+ const sequential=lines.every(s=>!/[\s,]/.test(s));
+ if(sequential && lines.length!==37)throw Error('单列格式需要 37 行');
+ lines.forEach((line,i)=>{
+  const pair=sequential?[line,String(i+1),line]:line.match(/^Z?(\d+)(?:\s*,\s*|\s+)(\S+)$/i);
+  if(!pair)throw Error('格式错误：'+line.slice(0,32));
+  const k=Number(pair[1]), v=Number(pair[2]);
+  if(k<1||k>37||seen.has(k))throw Error('编号重复或越界：Z'+k);
+  if(!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(pair[2])||Math.abs(v)>1e7)
+   throw Error('Z'+k+' 系数无效');
+  seen.add(k);values[k-1]=v;
+ });
+ return values;
+}
+$('zfile').onchange=async()=>{
+ const file=$('zfile').files[0];
+ if(!file)return;
+ const controls=form.querySelectorAll('button,#terms input,#zfile');
+ controls.forEach(el=>el.disabled=true);
+ try{
+  if(file.size>65536)throw Error('文件超过 64 KiB');
+  setTerms(parseZ(await file.text()),'已载入 '+file.name+'，可继续编辑');
+ }catch(err){
+  $('zfile').value='';
+  $('zstatus').style.color='#b93232';
+  $('zstatus').textContent=err.message+'，原系数未更改';
+ }finally{controls.forEach(el=>el.disabled=false)}
+};
+countTerms();
 function syncFields(){
  const mode=field('pattern').value;
  const active={line:['width','height'],lines:['width','height','lines','ratio'],
@@ -127,10 +194,11 @@ $('save').onclick=()=>{
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows.join('\n')],{type:'text/csv'}));
  a.download='aerial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
-$('form').onreset=()=>setTimeout(()=>{syncFields();form.requestSubmit()},0);
+$('form').onreset=()=>setTimeout(()=>{setTerms(defaults.zernike,'');syncFields();form.requestSubmit()},0);
 $('form').onsubmit=async e=>{
  e.preventDefault();if($('run').disabled)return;
  const params=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,field(k).type==='number'?Number(v):v]));
+ params.zernike=terms.map(el=>Number(el.value));
  $('msg').className='';$('msg').textContent='正在计算…';$('read').textContent='';
  $('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=true);
  try{

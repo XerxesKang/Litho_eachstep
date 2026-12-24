@@ -1,0 +1,5 @@
+# Fringe / unit RMS / waves
+Z7 0.02
+Z8 -0.01
+Z9 0.005
+Z37 1e-3

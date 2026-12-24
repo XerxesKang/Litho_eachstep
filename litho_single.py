@@ -6,7 +6,7 @@
 """Vector Abbe aerial imaging. All lengths in nm."""
 from dataclasses import dataclass, asdict
 import numpy as np
-from scipy.special import j1
+from scipy.special import j1, eval_jacobi
 from scipy.fft import fft2, ifft2, next_fast_len
 
 
@@ -29,8 +29,6 @@ class Settings:
     pixels: int = 512
     step: float = 20
     focus: float = 0
-    coma: float = .02
-    axis: float = 0
 
     pattern: str = 'lines'
     tone: str = 'bright'
@@ -42,7 +40,13 @@ class Settings:
     cell: float = 80
     txt: str = ''
 
+    zernike: tuple[float, ...] | list[float] = (0.,)*6 + (.02,) + (0.,)*30
+
     def validate(self):
+        if (not isinstance(self.zernike, (list, tuple)) or len(self.zernike) != 37
+                or any(type(c) not in (int, float) or not abs(c) <= 1e7
+                       for c in self.zernike)):
+            raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
         choices = dict(pattern=('line','lines','hole','holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
@@ -51,7 +55,7 @@ class Settings:
         if not isinstance(self.txt, str):
             raise ValueError('TXT 格式错误')
         for key, value in asdict(self).items():
-            if key in choices or key == 'txt':
+            if key in choices or key in ('txt', 'zernike'):
                 continue
             if type(value) not in (int, float) or not abs(value) <= 1e7:
                 raise ValueError(f'{key} 数值无效')
@@ -172,6 +176,27 @@ def spectrum(p, fx, fy):
     return mask
 
 
+# Fringe ordering: cosine before sine, followed by the extra spherical Z37.
+FRINGE = [(2*k-m, signed) for k in range(6) for m in range(k, -1, -1)
+          for signed in ((m, -m) if m else (0,))] + [(12, 0)]
+
+
+def wavefront(x, y, coefficients):
+    """Unit-RMS disk modes in waves. Negative m denotes sine."""
+    r2 = x*x + y*y
+    q = x + 1j*y
+    waves = np.zeros_like(r2, dtype=float)
+    for (n, signed), weight in zip(FRINGE, coefficients):
+        if not weight:
+            continue
+        m = abs(signed)
+        radial = eval_jacobi((n-m)//2, 0, m, 2*r2-1)
+        angular = q**m
+        norm = np.sqrt((n+1)*(2 if m else 1))
+        waves += weight*norm*radial*(angular.imag if signed < 0 else angular.real)
+    return waves
+
+
 def simulate(p=Settings()):
     p.validate()
     points = source(p)
@@ -198,9 +223,7 @@ def simulate(p=Settings()):
         u, v = a*p.na/p.nw, d*p.na/p.nw
         cw = np.sqrt(1-u*u-v*v)
         cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
-        theta = np.deg2rad(p.axis)
-        z = np.sqrt(8)*(3*r2-2)*(a*np.cos(theta)+d*np.sin(theta))
-        waves = p.coma*z+p.focus*p.nw*(cw-1)/p.wavelength
+        waves = wavefront(a, d, p.zernike) + p.focus*p.nw*(cw-1)/p.wavelength
         pupil = np.sqrt(cm/cw)*np.exp(2j*np.pi*waves)
         grid.fill(0)
         grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
@@ -240,6 +263,10 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 #legend{height:9px;flex:1;border-radius:4px;background:linear-gradient(90deg,#081429,#1d477f,#008f9b,#49d9ac,#ffe67b,#fffde8)}
 .bar{max-width:500px;margin:10px auto;font-size:12px}
 @media(max-width:800px){main{grid-template-columns:1fr}aside{grid-row:1}header small{display:none}}
+#aberrations{background:#eff8f7;padding:12px;margin-bottom:16px;border-radius:8px;font-size:12px}
+summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
+#nz{float:right;font-size:11px}#terms{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:310px;overflow:auto}
+#zstatus{display:block;overflow-wrap:anywhere}#aberrations section{margin:10px 0}
 </style>
 <header><div class="logo"></div><b>光刻空间像</b><small>VECTOR ABBE</small></header>
 <main><form id="form"><div id="fields"></div>
@@ -257,7 +284,7 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 <script>
 const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
- ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'离焦 (nm)',coma:'彗差 (λ RMS)',axis:'彗差方位 (°)'}],
+ ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'晶圆轴向位移 (nm)'}],
  ['二值薄掩模',{width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
  ['环形光源 · Jones 偏振',{inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
  ['晶圆采样',{pixels:'每轴像素数',step:'像素间距 (nm)'}]];
@@ -274,13 +301,76 @@ field('width').parentNode.insertAdjacentHTML('beforebegin',`
 <option value="txt">导入 TXT</option></select></label>
 <label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
 <option value="dark">暗条纹 / 暗孔</option></select></label>
-<label style="grid-column:1/-1">0/1 矩阵 · 最大 512 × 512，首行为顶部
+<label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
 <label>光源偏振<select name="polarization">
 <option value="x">X 线偏振</option><option value="y">Y 线偏振</option>
 <option value="s">S 切向</option><option value="p">P 径向</option>
 <option value="custom">自定义 Jones</option></select></label>`);
+field('focus').closest('fieldset').insertAdjacentHTML('afterend',`
+<details id="aberrations">
+<summary>Fringe Z1–Z37 · λ RMS <span id="nz"></span></summary>
+<p>单位圆 RMS 归一化。正 m 为余弦，负 m 为正弦。Z4 与晶圆位移相位相加。</p>
+<label>导入像差 TXT<input id="zfile" type="file" accept=".txt,text/plain"></label>
+<p>UTF-8，≤ 64 KiB。按 Z1–Z37 顺序每行一个系数，共 37 行；或每行写编号和系数，如 <code>Z7 0.02</code>、<code>8,-0.01</code>。支持空格、制表符、逗号与 # 注释。导入替换全部系数，未列项归零。</p>
+<output id="zstatus" role="status"></output>
+<section><button type="button" id="zero">全部清零</button><button type="button" id="zdefault">恢复 Z7 默认值</button></section>
+<div id="terms"></div></details>`);
+const names=['活塞','X 倾斜','Y 倾斜','离焦','正像散','斜像散','X 彗差','Y 彗差','球差'];
+const terms=__FRINGE__.map(([n,m],i)=>{
+ const label=document.createElement('label');
+ label.textContent='Z'+(i+1)+' · '+(names[i]||('n='+n+' m='+m));
+ const input=document.createElement('input');
+ input.type='number';input.step='any';input.required=true;
+ input.defaultValue=defaults.zernike[i];
+ label.append(input);$('terms').append(label);
+ return input;
+});
+function countTerms(){
+ $('nz').textContent=terms.filter(el=>+el.value!==0).length+' 项非零';
+}
+function setTerms(values,message){
+ terms.forEach((el,i)=>el.value=values[i]);
+ $('zstatus').textContent=message;
+ $('zstatus').style.color='';
+ $('zfile').value='';
+ countTerms();
+}
+$('terms').oninput=()=>{countTerms();$('zstatus').textContent='已手动修改'};
+$('zero').onclick=()=>setTerms(Array(37).fill(0),'已清零');
+$('zdefault').onclick=()=>setTerms(defaults.zernike,'已恢复默认系数');
+function parseZ(text){
+ const lines=text.split(/\r\n?|\n/).map(s=>s.split('#')[0].trim()).filter(Boolean);
+ const values=Array(37).fill(0), seen=new Set();
+ const sequential=lines.every(s=>!/[\s,]/.test(s));
+ if(sequential && lines.length!==37)throw Error('单列格式需要 37 行');
+ lines.forEach((line,i)=>{
+  const pair=sequential?[line,String(i+1),line]:line.match(/^Z?(\d+)(?:\s*,\s*|\s+)(\S+)$/i);
+  if(!pair)throw Error('格式错误：'+line.slice(0,32));
+  const k=Number(pair[1]), v=Number(pair[2]);
+  if(k<1||k>37||seen.has(k))throw Error('编号重复或越界：Z'+k);
+  if(!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(pair[2])||Math.abs(v)>1e7)
+   throw Error('Z'+k+' 系数无效');
+  seen.add(k);values[k-1]=v;
+ });
+ return values;
+}
+$('zfile').onchange=async()=>{
+ const file=$('zfile').files[0];
+ if(!file)return;
+ const controls=form.querySelectorAll('button,#terms input,#zfile');
+ controls.forEach(el=>el.disabled=true);
+ try{
+  if(file.size>65536)throw Error('文件超过 64 KiB');
+  setTerms(parseZ(await file.text()),'已载入 '+file.name+'，可继续编辑');
+ }catch(err){
+  $('zfile').value='';
+  $('zstatus').style.color='#b93232';
+  $('zstatus').textContent=err.message+'，原系数未更改';
+ }finally{controls.forEach(el=>el.disabled=false)}
+};
+countTerms();
 function syncFields(){
  const mode=field('pattern').value;
  const active={line:['width','height'],lines:['width','height','lines','ratio'],
@@ -346,10 +436,11 @@ $('save').onclick=()=>{
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows.join('\n')],{type:'text/csv'}));
  a.download='aerial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
-$('form').onreset=()=>setTimeout(()=>{syncFields();form.requestSubmit()},0);
+$('form').onreset=()=>setTimeout(()=>{setTerms(defaults.zernike,'');syncFields();form.requestSubmit()},0);
 $('form').onsubmit=async e=>{
  e.preventDefault();if($('run').disabled)return;
  const params=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,field(k).type==='number'?Number(v):v]));
+ params.zernike=terms.map(el=>Number(el.value));
  $('msg').className='';$('msg').textContent='正在计算…';$('read').textContent='';
  $('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=true);
  try{
@@ -383,6 +474,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/':
             return self.send_error(404)
         html = HTML
+        html = html.replace("__FRINGE__", json.dumps(FRINGE))
         self.reply(html.replace('__DEFAULTS__', json.dumps(asdict(Settings()))).encode(),
                    'text/html; charset=utf-8')
 
@@ -439,7 +531,7 @@ class Imaging(unittest.TestCase):
             c = np.sqrt(1-p.na**2*r.clip(max=1))
             amp = np.sqrt(1-p.na**2*r.clip(max=1)/16)/c
             reference += amp[0, 0]
-            phase = p.coma*np.sqrt(8)*a*(3*r-2)+p.focus*(c-1)/p.wavelength
+            phase = p.zernike[6]*np.sqrt(8)*a*(3*r-2)+p.focus*(c-1)/p.wavelength
             pupil = inside*mask*np.sqrt(amp)*np.exp(2j*np.pi*phase)
             u, v = a*p.na, b*p.na
             for component in (1-u*u/(1+c), -u*v/(1+c), -u):
@@ -475,6 +567,28 @@ class Imaging(unittest.TestCase):
     def test_polarizations(self):
         for mode, vector in [('x',[1,0]), ('y',[0,1]), ('s',[-.8,.6]), ('p',[.6,.8])]:
             np.testing.assert_allclose(polarization(Settings(polarization=mode), .3, .4), vector)
+
+    def test_fringe_modes(self):
+        self.assertEqual(FRINGE[6:9], [(3, 1), (3, -1), (4, 0)])
+        self.assertEqual(FRINGE[-1], (12, 0))
+        # Disk quadrature in radius squared and azimuth.
+        t, w = np.polynomial.legendre.leggauss(16)
+        q = np.sqrt((1+t[:, None])/2)*np.exp(2j*np.pi*np.arange(32)/32)
+        modes = np.array([wavefront(q.real, q.imag, row) for row in np.eye(37)])
+        gram = np.einsum('ijk,ljk,j->il', modes, modes, w)/64
+        np.testing.assert_allclose(gram, np.eye(37), atol=1e-12)
+
+    def test_zernike_piston_and_spherical(self):
+        opts = dict(pixels=128, samples=9)
+        ref = simulate(Settings(**opts))
+        z = [0.]*37
+        z[0], z[6] = .4, .02
+        np.testing.assert_allclose(simulate(Settings(**opts, zernike=z)), ref, atol=1e-12)
+        z[36] = .08
+        self.assertGreater(abs(simulate(Settings(**opts, zernike=z))-ref).max(), .001)
+        for invalid in (z[:-1], [float('nan')]*37):
+            with self.assertRaises(ValueError):
+                Settings(zernike=invalid).validate()
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ class Imaging(unittest.TestCase):
             c = np.sqrt(1-p.na**2*r.clip(max=1))
             amp = np.sqrt(1-p.na**2*r.clip(max=1)/16)/c
             reference += amp[0, 0]
-            phase = p.coma*np.sqrt(8)*a*(3*r-2)+p.focus*(c-1)/p.wavelength
+            phase = p.zernike[6]*np.sqrt(8)*a*(3*r-2)+p.focus*(c-1)/p.wavelength
             pupil = inside*mask*np.sqrt(amp)*np.exp(2j*np.pi*phase)
             u, v = a*p.na, b*p.na
             for component in (1-u*u/(1+c), -u*v/(1+c), -u):
@@ -76,3 +76,26 @@ class Imaging(unittest.TestCase):
         from abbe import polarization
         for mode, vector in [('x',[1,0]), ('y',[0,1]), ('s',[-.8,.6]), ('p',[.6,.8])]:
             np.testing.assert_allclose(polarization(Settings(polarization=mode), .3, .4), vector)
+
+    def test_fringe_modes(self):
+        from abbe import FRINGE, wavefront
+        self.assertEqual(FRINGE[6:9], [(3, 1), (3, -1), (4, 0)])
+        self.assertEqual(FRINGE[-1], (12, 0))
+        # Disk quadrature in radius squared and azimuth.
+        t, w = np.polynomial.legendre.leggauss(16)
+        q = np.sqrt((1+t[:, None])/2)*np.exp(2j*np.pi*np.arange(32)/32)
+        modes = np.array([wavefront(q.real, q.imag, row) for row in np.eye(37)])
+        gram = np.einsum('ijk,ljk,j->il', modes, modes, w)/64
+        np.testing.assert_allclose(gram, np.eye(37), atol=1e-12)
+
+    def test_zernike_piston_and_spherical(self):
+        opts = dict(pixels=128, samples=9)
+        ref = simulate(Settings(**opts))
+        z = [0.]*37
+        z[0], z[6] = .4, .02
+        np.testing.assert_allclose(simulate(Settings(**opts, zernike=z)), ref, atol=1e-12)
+        z[36] = .08
+        self.assertGreater(abs(simulate(Settings(**opts, zernike=z))-ref).max(), .001)
+        for invalid in (z[:-1], [float('nan')]*37):
+            with self.assertRaises(ValueError):
+                Settings(zernike=invalid).validate()

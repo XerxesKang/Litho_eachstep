@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from abbe import Settings, simulate, source
+from abbe import FRINGE, Settings, simulate, source
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -18,6 +18,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/':
             return self.send_error(404)
         html = Path(__file__).with_name('index.html').read_text(encoding='utf8')
+        html = html.replace("__FRINGE__", json.dumps(FRINGE))
         self.reply(html.replace('__DEFAULTS__', json.dumps(asdict(Settings()))).encode(),
                    'text/html; charset=utf-8')
 

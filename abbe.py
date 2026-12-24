@@ -1,7 +1,7 @@
 """Vector Abbe aerial imaging. All lengths in nm."""
 from dataclasses import dataclass, asdict
 import numpy as np
-from scipy.special import j1
+from scipy.special import j1, eval_jacobi
 from scipy.fft import fft2, ifft2, next_fast_len
 
 
@@ -24,8 +24,6 @@ class Settings:
     pixels: int = 512
     step: float = 20
     focus: float = 0
-    coma: float = .02
-    axis: float = 0
 
     pattern: str = 'lines'
     tone: str = 'bright'
@@ -37,7 +35,13 @@ class Settings:
     cell: float = 80
     txt: str = ''
 
+    zernike: tuple[float, ...] | list[float] = (0.,)*6 + (.02,) + (0.,)*30
+
     def validate(self):
+        if (not isinstance(self.zernike, (list, tuple)) or len(self.zernike) != 37
+                or any(type(c) not in (int, float) or not abs(c) <= 1e7
+                       for c in self.zernike)):
+            raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
         choices = dict(pattern=('line','lines','hole','holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
@@ -46,7 +50,7 @@ class Settings:
         if not isinstance(self.txt, str):
             raise ValueError('TXT 格式错误')
         for key, value in asdict(self).items():
-            if key in choices or key == 'txt':
+            if key in choices or key in ('txt', 'zernike'):
                 continue
             if type(value) not in (int, float) or not abs(value) <= 1e7:
                 raise ValueError(f'{key} 数值无效')
@@ -167,6 +171,27 @@ def spectrum(p, fx, fy):
     return mask
 
 
+# Fringe ordering: cosine before sine, followed by the extra spherical Z37.
+FRINGE = [(2*k-m, signed) for k in range(6) for m in range(k, -1, -1)
+          for signed in ((m, -m) if m else (0,))] + [(12, 0)]
+
+
+def wavefront(x, y, coefficients):
+    """Unit-RMS disk modes in waves. Negative m denotes sine."""
+    r2 = x*x + y*y
+    q = x + 1j*y
+    waves = np.zeros_like(r2, dtype=float)
+    for (n, signed), weight in zip(FRINGE, coefficients):
+        if not weight:
+            continue
+        m = abs(signed)
+        radial = eval_jacobi((n-m)//2, 0, m, 2*r2-1)
+        angular = q**m
+        norm = np.sqrt((n+1)*(2 if m else 1))
+        waves += weight*norm*radial*(angular.imag if signed < 0 else angular.real)
+    return waves
+
+
 def simulate(p=Settings()):
     p.validate()
     points = source(p)
@@ -193,9 +218,7 @@ def simulate(p=Settings()):
         u, v = a*p.na/p.nw, d*p.na/p.nw
         cw = np.sqrt(1-u*u-v*v)
         cm = np.sqrt(1-r2*(p.na/(p.reduction*p.nm))**2)
-        theta = np.deg2rad(p.axis)
-        z = np.sqrt(8)*(3*r2-2)*(a*np.cos(theta)+d*np.sin(theta))
-        waves = p.coma*z+p.focus*p.nw*(cw-1)/p.wavelength
+        waves = wavefront(a, d, p.zernike) + p.focus*p.nw*(cw-1)/p.wavelength
         pupil = np.sqrt(cm/cw)*np.exp(2j*np.pi*waves)
         grid.fill(0)
         grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
