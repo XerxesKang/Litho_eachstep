@@ -1,6 +1,7 @@
 """Vector Abbe aerial imaging. All lengths in nm."""
 from dataclasses import dataclass, asdict
 import numpy as np
+from scipy.special import j1
 from scipy.fft import fft2, ifft2, next_fast_len
 
 
@@ -26,23 +27,53 @@ class Settings:
     coma: float = .02
     axis: float = 0
 
+    pattern: str = 'lines'
+    tone: str = 'bright'
+    polarization: str = 'custom'
+    diameter: float = 1600
+    rows: int = 3
+    pitch_x: float = 3200
+    pitch_y: float = 3200
+    cell: float = 80
+    txt: str = ''
+
     def validate(self):
+        choices = dict(pattern=('line','lines','hole','holes','txt'),
+                       tone=('bright','dark'), polarization=('x','y','s','p','custom'))
+        for key, options in choices.items():
+            if getattr(self, key) not in options:
+                raise ValueError(f'{key} 选项无效')
+        if not isinstance(self.txt, str):
+            raise ValueError('TXT 格式错误')
         for key, value in asdict(self).items():
+            if key in choices or key == 'txt':
+                continue
             if type(value) not in (int, float) or not abs(value) <= 1e7:
                 raise ValueError(f'{key} 数值无效')
-        for key, lo, hi in [('lines', 1, 100), ('pixels', 32, 1024), ('samples', 3, 101)]:
+        for key, lo, hi in [('rows', 1, 100), ('lines', 1, 100), ('pixels', 32, 1024), ('samples', 3, 101)]:
             v = getattr(self, key)
             if type(v) != int or not lo <= v <= hi:
                 raise ValueError(f'{key} 需要 {lo} 到 {hi} 的整数')
         if min(self.wavelength, self.na, self.nm, self.nw, self.reduction,
-               self.width, self.height, self.ratio, self.step) < 1e-6:
+               self.width, self.height, self.diameter, self.pitch_x, self.pitch_y, self.cell, self.ratio, self.step) < 1e-6:
             raise ValueError('光学和几何尺寸参数必须为正')
         if self.na >= min(self.nw, self.nm*self.reduction):
             raise ValueError('NA 必须小于晶圆折射率和掩模折射率乘缩小率')
         if not 0 <= self.inner < self.outer <= 1:
             raise ValueError('需要 0 ≤ 内 σ < 外 σ ≤ 1')
-        span = self.width*(self.lines+(self.lines-1)/self.ratio)
-        if max(span, self.height) > self.step*self.pixels*self.reduction:
+        if self.pattern == 'txt':
+            span = max(parse_txt(self.txt).shape)*self.cell
+        elif self.pattern in ('hole', 'holes'):
+            span = self.diameter
+            if self.pattern == 'holes':
+                if ((self.lines > 1 and self.pitch_x < span) or
+                        (self.rows > 1 and self.pitch_y < span)):
+                    raise ValueError('孔中心距不能小于孔径')
+                span += max((self.lines-1)*self.pitch_x, (self.rows-1)*self.pitch_y)
+        else:
+            count = self.lines if self.pattern == 'lines' else 1
+            span = max(self.height, self.width*(count+(count-1)/self.ratio))
+        if span > self.step*self.pixels*self.reduction:
             raise ValueError('图案超过视场，请增加采样数或像素间距')
         if self.step >= self.wavelength/(4*self.na):
             raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
@@ -70,20 +101,75 @@ def rotate(u, v, c, e):
     return np.array([e[0]-u*d, e[1]-v*d, -(1+c)*d])
 
 
-def spectrum(p, fx, fy):
-    w, h = p.width/p.reduction, p.height/p.reduction
-    t = fx*w*(1+1/p.ratio)
-    # Centered finite array factor, including its removable singularities.
+def parse_txt(text):
+    rows = []
+    for line in text.lstrip('\ufeff').splitlines():
+        line = line.partition('#')[0].strip()
+        if not line:
+            continue
+        fields = line.replace(',', ' ').split()
+        if len(fields) == 1 and ',' not in line:
+            fields = list(line)
+        if not fields or any(v not in ('0', '1') for v in fields):
+            raise ValueError('TXT 仅支持 0 和 1')
+        if rows and len(fields) != len(rows[0]):
+            raise ValueError('TXT 各行列数应相同')
+        if len(fields) > 512 or len(rows) >= 512:
+            raise ValueError('TXT 最大 512 × 512')
+        rows.append(fields)
+    if not rows:
+        raise ValueError('请选择非空的 TXT 掩模')
+    return np.array(rows[::-1], dtype=float)
+
+
+def polarization(p, sx, sy):
+    if p.polarization == 'custom':
+        return np.linalg.eigh(jones(p.angle, p.phase))[1][:, -1]
+    if p.polarization in ('x', 'y'):
+        return np.eye(2)[int(p.polarization == 'y')]
+    phi = np.arctan2(sy, sx) if sx or sy else 0.
+    if p.polarization == 's':
+        phi += np.pi/2
+    return np.array([np.cos(phi), np.sin(phi)])
+
+
+def array_factor(t, count):
     k = np.rint(t)
-    array = p.lines*np.sinc(p.lines*(t-k))/np.sinc(t-k)
-    array *= np.cos(np.pi*(p.lines-1)*k)
-    return w*h*np.sinc(w*fx)*np.sinc(h*fy)*array/(p.pixels*p.step)**2
+    return count*np.sinc(count*(t-k))/np.sinc(t-k)*np.cos(np.pi*(count-1)*k)
+
+
+def spectrum(p, fx, fy):
+    if p.pattern == 'txt':
+        values = parse_txt(p.txt)
+        cell = p.cell/p.reduction
+
+        def basis(f, size):
+            centers = (np.arange(size)-(size-1)/2)*cell
+            return np.exp(-2j*np.pi*np.outer(f, centers))
+
+        area = basis(fy, len(values)) @ values @ basis(fx, values.shape[1]).T
+        area *= cell**2*np.sinc(cell*fx)*np.sinc(cell*fy)
+    elif p.pattern in ('hole', 'holes'):
+        radius = p.diameter/(2*p.reduction)
+        t = 2*np.pi*radius*np.hypot(fx, fy)
+        area = np.pi*radius**2*np.divide(2*j1(t), t, out=np.ones_like(t), where=t!=0)
+        if p.pattern == 'holes':
+            area *= array_factor(fx*p.pitch_x/p.reduction, p.lines)
+            area *= array_factor(fy*p.pitch_y/p.reduction, p.rows)
+    else:
+        w, h = p.width/p.reduction, p.height/p.reduction
+        area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
+        if p.pattern == 'lines':
+            area *= array_factor(fx*w*(1+1/p.ratio), p.lines)
+    mask = area/(p.pixels*p.step)**2
+    if p.tone == 'dark':
+        return ((fx == 0) & (fy == 0)).astype(float)-mask
+    return mask
 
 
 def simulate(p=Settings()):
     p.validate()
     points = source(p)
-    e = np.linalg.eigh(jones(p.angle, p.phase))[1][:, -1]
     n = p.pixels
     radius = n*p.step*p.na/p.wavelength
     b = int(np.floor(2*radius))
@@ -99,6 +185,7 @@ def simulate(p=Settings()):
     mask = spectrum(p, freq[None, :], freq[:, None])
     grid = np.zeros((3, m, m), complex)
     for sx, sy in points:
+        e = polarization(p, sx, sy)
         x, y = f/radius+sx, f/radius+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
         a, d = x[ix], y[iy]

@@ -26,7 +26,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         try:
             size = int(self.headers.get('Content-Length', 0))
-            if not 0 < size <= 4096:
+            if not 0 < size <= 2097152:
                 raise ValueError('请求长度无效')
             p = Settings(**json.loads(self.rfile.read(size)))
             result = simulate(p)

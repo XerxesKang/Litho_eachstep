@@ -11,8 +11,8 @@ article,form{background:white;border:1px solid #dbe4ea;border-radius:14px;paddin
 h2{font-size:16px;margin:0}section,.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 fieldset{border:none;padding:0;margin:0 0 16px;display:grid;grid-template-columns:1fr 1fr;gap:9px}
 legend{padding:0;margin-bottom:9px;font-weight:700;color:#087d77}
-label{font-size:12px;color:#476071}input,select,button{font:inherit;border:1px solid #ccdbe3;background:#f7fafb;border-radius:7px;padding:7px;color:#163848}
-input{display:block;width:100%;margin-top:3px;font-size:14px}
+label,fieldset{min-width:0}label{font-size:12px;color:#476071}input,select,button{font:inherit;border:1px solid #ccdbe3;background:#f7fafb;border-radius:7px;padding:7px;color:#163848}
+form select,input{display:block;width:100%;margin-top:3px;font-size:14px}
 button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{opacity:.55}
 #run{background:#087d77;color:white;flex:1;padding:10px}
 #msg{margin:12px 0;color:#096f69}#msg.bad{color:#b93232}
@@ -25,7 +25,7 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 <header><div class="logo"></div><b>光刻空间像</b><small>VECTOR ABBE</small></header>
 <main><form id="form"><div id="fields"></div>
 <section><button type="reset">恢复默认</button><button id="run">计算空间像</button></section>
-<p><small>条纹为透光区。线空比 = 线宽 / 间距。偏振角为 0° 时为 X 线偏振。</small></p></form>
+<p><small>亮图案透光，暗图案遮光。线空比 = 线宽 / 间距。尺寸均按掩模侧输入。</small></p></form>
 <aside><article><section><h2>晶圆面 · 相对强度</h2>
 <select id="zoom" aria-label="视野"><option value="2">中心 2×</option><option value="1">全视场</option><option value="4">中心 4×</option></select>
 <button id="save" disabled>导出 CSV</button></section>
@@ -39,14 +39,43 @@ button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{o
 const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
  ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'离焦 (nm)',coma:'彗差 (λ RMS)',axis:'彗差方位 (°)'}],
- ['二值薄掩模',{width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比'}],
+ ['二值薄掩模',{width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
  ['环形光源 · Jones 偏振',{inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
  ['晶圆采样',{pixels:'每轴像素数',step:'像素间距 (nm)'}]];
 for(const [title,fields] of groups){
  $('fields').insertAdjacentHTML('beforeend','<fieldset><legend>'+title+'</legend>'+
  Object.entries(fields).map(([k,v])=>'<label>'+v+'<input type="number" required step="'+
- (['samples','pixels','lines'].includes(k)?1:'any')+'" name="'+k+'" value="'+defaults[k]+'"></label>').join('')+'</fieldset>');
+ (['samples','pixels','lines','rows'].includes(k)?1:'any')+'" name="'+k+'" value="'+defaults[k]+'"></label>').join('')+'</fieldset>');
 }
+const form=$('form'), field=k=>form.elements.namedItem(k);
+field('width').parentNode.insertAdjacentHTML('beforebegin',`
+<label>图案<select name="pattern">
+<option value="lines">密集线</option><option value="line">孤立线</option>
+<option value="hole">孤立孔</option><option value="holes">密集孔</option>
+<option value="txt">导入 TXT</option></select></label>
+<label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
+<option value="dark">暗条纹 / 暗孔</option></select></label>
+<label style="grid-column:1/-1">0/1 矩阵 · 最大 512 × 512，首行为顶部
+<input id="file" type="file" accept=".txt,text/plain" required></label>`);
+field('samples').parentNode.insertAdjacentHTML('afterend',`
+<label>光源偏振<select name="polarization">
+<option value="x">X 线偏振</option><option value="y">Y 线偏振</option>
+<option value="s">S 切向</option><option value="p">P 径向</option>
+<option value="custom">自定义 Jones</option></select></label>`);
+function syncFields(){
+ const mode=field('pattern').value;
+ const active={line:['width','height'],lines:['width','height','lines','ratio'],
+ hole:['diameter'],holes:['diameter','lines','rows','pitch_x','pitch_y'],txt:['cell','file']};
+ function show(input,visible){
+  input.parentNode.hidden=!visible;
+  input.disabled=!visible;
+ }
+ for(const k of Object.values(active).flat())show(field(k),active[mode].includes(k));
+ field('lines').parentNode.firstChild.data=mode==='holes'?'孔列数':'条纹数';
+ for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
+}
+form.onchange=syncFields;
+syncFields();
 let p,data,peak,start,count,bitmap;
 const colors=['081429','1d477f','008f9b','49d9ac','ffe67b','fffde8'].map(s=>s.match(/../g).map(v=>parseInt(v,16)));
 function render(){
@@ -98,20 +127,25 @@ $('save').onclick=()=>{
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows.join('\n')],{type:'text/csv'}));
  a.download='aerial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
 };
-$('form').onreset=()=>setTimeout(()=>$('form').requestSubmit(),0);
+$('form').onreset=()=>setTimeout(()=>{syncFields();form.requestSubmit()},0);
 $('form').onsubmit=async e=>{
  e.preventDefault();if($('run').disabled)return;
- const params=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,Number(v)]));
+ const params=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,field(k).type==='number'?Number(v):v]));
  $('msg').className='';$('msg').textContent='正在计算…';$('read').textContent='';
- $('form').querySelectorAll('input,button').forEach(el=>el.disabled=true);
+ $('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=true);
  try{
+  if(params.pattern==='txt'){
+   const file=$('file').files[0];
+   if(file.size>1048576)throw Error('TXT 文件不能超过 1 MiB');
+   params.txt=await file.text();
+  }
   const res=await fetch('/simulate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(params)});
   if(!res.ok)throw Error((await res.json()).error);
   const buf=await res.arrayBuffer();data=new Float32Array(buf,4);p=params;render();
   $('msg').textContent=p.pixels+' × '+p.pixels+' px　·　'+new DataView(buf).getUint32(0,true)+' 个光源点　·　全透强度 = 1';
   $('save').disabled=false;
  }catch(err){$('msg').className='bad';$('msg').textContent=err.message+(bitmap?'（保留上次结果）':'')}
- finally{$('form').querySelectorAll('input,button').forEach(el=>el.disabled=false)}
+ finally{$('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=false);syncFields()}
 };
 $('form').requestSubmit();
 </script></html>

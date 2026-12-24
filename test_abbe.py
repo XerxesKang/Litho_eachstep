@@ -47,3 +47,32 @@ class Imaging(unittest.TestCase):
     def test_sampling(self):
         with self.assertRaises(ValueError):
             simulate(Settings(step=120))
+
+    def test_txt_rectangle(self):
+        for tone in ('bright', 'dark'):
+            p = dict(samples=9, pixels=128, tone=tone)
+            expected = simulate(Settings(pattern='line', **p))
+            actual = simulate(Settings(pattern='txt', cell=1600, txt='1\n'*5, **p))
+            np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+    def test_txt_orientation(self):
+        from abbe import parse_txt
+        np.testing.assert_equal(parse_txt('1,0\n0 1'), [[0, 1], [1, 0]])
+        for bad in ('', '10\n1', '012'):
+            with self.assertRaises(ValueError):
+                parse_txt(bad)
+
+    def test_holes(self):
+        from abbe import spectrum
+        f = np.zeros((1, 1))
+        for pattern, count in [('hole', 1), ('holes', 9)]:
+            p = Settings(pattern=pattern)
+            expected = np.pi*200**2*count/(512*20)**2
+            self.assertAlmostEqual(spectrum(p, f, f).item(), expected)
+        with self.assertRaises(ValueError):
+            Settings(pattern='holes', pitch_x=800).validate()
+
+    def test_polarizations(self):
+        from abbe import polarization
+        for mode, vector in [('x',[1,0]), ('y',[0,1]), ('s',[-.8,.6]), ('p',[.6,.8])]:
+            np.testing.assert_allclose(polarization(Settings(polarization=mode), .3, .4), vector)
