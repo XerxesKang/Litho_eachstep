@@ -97,3 +97,17 @@ Z37 1e-3
 有限阵列选择“自定义”。Python 示例为 `Settings(pattern="custom_lines", lines=3, length_mode="fixed", height=8000)` 和 `Settings(pattern="custom_holes", lines=5, rows=3)`。
 
 计算后切换至“掩模图案”，可查看线、孔和 TXT 的明暗极性及掩模侧 µm 坐标。白色透光，深色遮光。全视场和中心放大均不改变计算参数。默认晶圆侧几何线宽为 100 nm，实际空间像受光学分辨率限制。
+
+## 图表和数据导出
+
+光源窗口可选紧凑、大、特大三档偏振箭头。为避免重叠，较大的箭头间距更宽，所有光源点仍参与计算和导出。空间像和光瞳图采用右侧竖直色条，上端为最大值。常量光瞳图仅标一个数值。
+
+切换结果窗口，在上方选择数据集和格式，点击“导出数据”。使用上次成功计算的参数和完整视场，显示缩放不影响文件。CSV 以逗号分隔，TXT 以制表符分隔，均带表头。MAT 使用 MATLAB v5 格式，坐标向量单独保存。二维表格首行是 X 坐标，首列是 Y 坐标，矩阵按 [y, x] 排列，坐标递增。
+
+| 数据集 | 内容与单位 |
+| --- | --- |
+| aerial | 空间像相对强度，晶圆 x_nm、y_nm |
+| profile_x / profile_y | X 或 Y 中心截线，坐标 nm 和 intensity |
+| source | 所有有效点的 sigma_x、sigma_y、Ex_real、Ex_imag、Ey_real、Ey_imag 及 weight，导入强度按最大值归一化 |
+| mask | 二值振幅透过率，掩模侧 x_nm、y_nm。按晶圆采样网格乘缩小倍率逐点采样，细于网格的结构可能遗漏 |
+| phase_rad / rc | 光瞳相位差（rad）或振幅补偿（无量纲），归一化坐标 qx、qy，光瞳外为 NaN |

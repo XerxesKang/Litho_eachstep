@@ -338,6 +338,89 @@ def simulate(p=Settings()):
     out[idx] = coeff[idx]
     return np.maximum(0, np.fft.fftshift(ifft2(out, norm='forward').real))
 
+
+def mask_samples(p, axis):
+    """Sample binary amplitude at mask-side coordinates in nm."""
+    x, y = axis[None, :], axis[:, None]
+
+    def distance(u, pitch, count):
+        if count == 1:
+            return u
+        offset = (count-1)/2 if count else 0
+        index = np.rint(u/pitch + offset)
+        if count:
+            index = np.clip(index, 0, count-1)
+        return u-(index-offset)*pitch
+
+    if p.pattern == 'txt':
+        a = parse_txt(p.txt)
+        ny, nx = a.shape
+        i = np.floor(x/p.cell+nx/2).astype(int)
+        j = np.floor(y/p.cell+ny/2).astype(int)
+        inside = (i >= 0) & (j >= 0) & (i < nx) & (j < ny)
+        on = inside & (a[j.clip(0, ny-1), i.clip(0, nx-1)] == 1)
+    elif 'hole' in p.pattern:
+        nx, ny = {'hole': (1, 1), 'holes': (0, 0), 'custom_holes': (p.lines, p.rows)}[p.pattern]
+        on = np.hypot(distance(x, p.pitch_x, nx), distance(y, p.pitch_y, ny)) <= p.diameter/2
+    else:
+        if p.direction == 'y' and p.pattern != 'line':
+            x, y = y, x
+        count = {'line': 1, 'lines': 0, 'custom_lines': p.lines}[p.pattern]
+        dx = distance(x, p.width*(1+1/p.ratio), count)
+        on = (dx >= -p.width/2) & (dx < p.width/2) & (abs(y) <= p.line_length/2)
+    return (on if p.tone == 'bright' else ~on).astype(np.uint8)
+
+
+def export_data(p, kind, fmt):
+    from io import BytesIO
+    from scipy.io import savemat
+
+    p.validate()
+    axis = (np.arange(p.pixels)-p.pixels//2)*p.step
+    grid = True
+    xname, yname = 'x_nm', 'y_nm'
+    if kind == 'source':
+        grid = False
+        _, rays = optics(p)
+        _, weights = weighted_source(p)
+        columns = dict(zip(('sigma_x', 'sigma_y', 'Ex_real', 'Ex_imag', 'Ey_real', 'Ey_imag'), rays.T))
+        columns['weight'] = weights
+    elif kind in ('phase_rad', 'rc'):
+        maps, _ = optics(p)
+        axis = np.linspace(-1, 1, maps.shape[-1])
+        xname, yname = 'qx', 'qy'
+        values = maps[int(kind == 'rc'), ::-1]
+    elif kind == 'mask':
+        axis = axis*p.reduction
+        values = mask_samples(p, axis)
+    elif kind in ('aerial', 'profile_x', 'profile_y'):
+        values = simulate(p)
+        if kind != 'aerial':
+            grid = False
+            along_x = kind == 'profile_x'
+            cut = (values if along_x else values.T)[p.pixels//2]
+            columns = {xname if along_x else yname: axis, 'intensity': cut}
+    else:
+        raise ValueError('未知数据类型')
+
+    if grid:
+        columns = {xname: axis, yname: axis, kind: values}
+    buf = BytesIO()
+    if fmt == 'mat':
+        savemat(buf, columns, oned_as='column')
+    elif fmt in ('csv', 'txt'):
+        sep = ',' if fmt == 'csv' else '\t'
+        if grid:
+            header = yname+'/'+xname+sep+sep.join(format(x, '.15g') for x in axis)
+            rows = np.column_stack((axis, values))
+        else:
+            header = sep.join(columns)
+            rows = np.column_stack(list(columns.values()))
+        np.savetxt(buf, rows, fmt='%.15g', delimiter=sep, header=header, comments='')
+    else:
+        raise ValueError('未知导出格式')
+    return buf.getvalue()
+
 import argparse
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -360,11 +443,16 @@ form select,input{display:block;width:100%;margin-top:3px;font-size:14px}
 button,select{cursor:pointer}button:hover{border-color:#098d85}button:disabled{opacity:.55}
 #run{background:#087d77;color:white;flex:1;padding:10px}
 #msg{margin:12px 0;color:#096f69}#msg.bad{color:#b93232}
-#map{width:min(100%,52vh);display:block;margin:auto;cursor:crosshair}
+#map{width:100%;display:block;margin:auto;cursor:crosshair}
 #plot{width:100%;display:block}article{margin-bottom:16px}
-#legend{height:9px;flex:1;border-radius:4px;background:linear-gradient(90deg,#081429,#1d477f,#008f9b,#49d9ac,#ffe67b,#fffde8)}
-.bar{max-width:500px;margin:10px auto;font-size:12px}
-@media(max-width:800px){main{grid-template-columns:1fr}aside{grid-row:1}header small{display:none}}
+.heat{display:grid;grid-template-columns:minmax(0,1fr) 82px;gap:8px;align-items:stretch}
+.heat canvas{display:block;width:100%;height:auto;aspect-ratio:1}
+#image .heat{max-width:calc(52vh + 90px);margin:22px auto}
+.bar{position:relative;display:block;margin:10px 0;font:11px monospace;color:#17384b}
+.pair .bar{margin:12% 0}.ramp{width:14px;border-radius:4px;height:100%;border:1px solid #a8b9c8}
+.bar span{position:absolute;left:19px;transform:translateY(-50%)}
+#downloads{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-top:12px}
+#save{background:#087d77;color:white}
 #aberrations{background:#eff8f7;padding:12px;margin-bottom:16px;border-radius:8px;font-size:12px}
 summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 #nz{float:right;font-size:11px}#terms{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:310px;overflow:auto}
@@ -372,7 +460,7 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 #views{display:flex;gap:6px}#views button{flex:1;font-weight:600}
 #views [aria-pressed=true]{background:#163848;color:white}
 .optic{display:block;width:100%;max-width:650px;margin:auto}
-.pair{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,315px),1fr))}
+.pair{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr))}
 .pair h3{text-align:center;font-size:14px}.pair output{display:block;text-align:center}
 </style>
 <header><div class="logo"></div><b>光刻空间像</b><small>VECTOR ABBE</small></header>
@@ -385,6 +473,9 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <button data-view="maskView">掩模图案</button>
 <button data-view="objective">物镜光瞳</button>
 </nav>
+<div id="downloads"><select id="dataset" aria-label="导出内容"></select>
+<select id="format" aria-label="文件格式"><option value="csv">CSV</option><option value="txt">TXT</option><option value="mat">MAT</option></select>
+<button id="save" disabled>导出数据</button></div>
 <div id="msg" role="status"></div>
 <article id="maskView" hidden>
 <section><h2>掩模面 · 二值透过率</h2><select id="maskZoom" aria-label="掩模放大倍率">
@@ -394,26 +485,27 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <section><small id="maskSpan"></small><small>白色透光 · 深色遮光</small></section></article>
 <article id="illum" hidden>
 <section><h2>光源采样 · 偏振方向</h2><output id="polname"></output></section>
+<label>偏振箭头 <select id="arrowSize"><option value="34">大</option><option value="52">特大</option><option value="18">紧凑</option></select></label>
 <canvas id="rays" class="optic" width="1000" height="1000"></canvas>
 <p id="raynote"></p><small>蓝点为实际光源点，橙色箭头表示电场方向。椭圆偏振显示电场轨迹及旋向，采用 exp(−iωt)。</small>
 </article>
 <article id="objective" hidden>
 <section><h2>物镜光瞳</h2><small>归一化半径 ρ ≤ 1 · 257 × 257</small></section>
 <div class="pair">
-<div><h3>相位差 Δφ / rad</h3><canvas id="phaseMap" class="optic" width="1000" height="1000"></canvas>
-<div class="bar" id="phaseBar"></div><output id="phaseVal"></output></div>
-<div><h3>RC 振幅补偿 / 无量纲</h3><canvas id="rcMap" class="optic" width="1000" height="1000"></canvas>
-<div class="bar" id="rcBar"></div><output id="rcVal"></output></div>
+<div><h3>相位差 Δφ / rad</h3><div class="heat"><canvas id="phaseMap" class="optic" width="1000" height="1000"></canvas>
+<div class="bar" id="phaseBar"></div></div><output id="phaseVal"></output></div>
+<div><h3>RC 振幅补偿 / 无量纲</h3><div class="heat"><canvas id="rcMap" class="optic" width="1000" height="1000"></canvas>
+<div class="bar" id="rcBar"></div></div><output id="rcVal"></output></div>
 </div>
 <p><small>相位相对理想光瞳，含 Zernike 像差与轴向位移，未按 2π 折返。RC = √(cos θₘ / cos θ𝓌)。移动指针查看局部值。</small></p>
 </article>
 <div id="image">
 <article><section><h2>晶圆面 · 相对强度</h2>
 <select id="zoom" aria-label="视野"><option value="2">中心 2×</option><option value="1">全视场</option><option value="4">中心 4×</option></select>
-<button id="save" disabled>导出 CSV</button></section>
+</section>
 
-<canvas id="map" width="800" height="800"></canvas>
-<div class="bar">0<div id="legend"></div><span id="peak"></span></div>
+<div class="heat"><canvas id="map" width="800" height="800"></canvas>
+<div class="bar" id="intensityBar"></div></div>
 <section><small id="scale"></small><output id="read"></output></section></article>
 <article><section><h2>中心截线</h2><select id="dir" aria-label="截线"><option value="x">沿 X · Y = 0</option><option value="y">沿 Y · X = 0</option></select></section>
 <canvas id="plot" width="1080" height="270"></canvas></article></div></aside></main>
@@ -541,6 +633,7 @@ form.onchange=syncFields;
 syncFields();
 for(const btn of $('views').children){
  btn.onclick=()=>{
+  chooseData(btn.dataset.view);
   for(const tab of $('views').children){
    $(tab.dataset.view).hidden=tab!==btn;
    tab.setAttribute('aria-pressed',String(tab===btn));
@@ -562,37 +655,58 @@ function axes(canvas,label){
  return g;
 }
 function arrow(g,x,y,a,size){
- g.save();g.translate(x,y);g.rotate(a);g.fillStyle='#b54809';
+ g.save();g.translate(x,y);g.rotate(a);g.fillStyle='#d14300';
  g.beginPath();g.moveTo(0,0);g.lineTo(-size,-size*.55);g.lineTo(-size,size*.55);g.fill();g.restore();
 }
+let lastRays;
+$('arrowSize').onchange=()=>{if(lastRays)sourceChart(lastRays)};
 function sourceChart(rays){
- const imported=p.illumination==='txt', samples=p.samples||41;
- const g=axes($('rays'),'σ'), stride=Math.ceil((samples-1)/40);
- const len=Math.min(37,640*stride/(samples-1));
+ lastRays=rays;
+ const samples=p.samples||41;
+ const g=axes($('rays'),'σ');
+ const len=Number($('arrowSize').value);
+ const placed=[];
  let shown=0;
  for(let i=0;i<rays.length;i+=6){
   const [sx,sy,ax,bx,ay,by]=rays.subarray(i,i+6);
   const x=510+400*sx,y=510-400*sy;
   g.fillStyle='#006da6';g.beginPath();g.arc(x,y,Math.min(4,240/samples),0,2*Math.PI);g.fill();
-  const skip=v=>Math.round(v*(samples-1)/2)%stride;
-  if(imported ? (i/6)%Math.ceil(rays.length/3000) : skip(sx)||skip(sy))continue;
+  if(placed.some(([u,v])=>(x-u)**2+(y-v)**2<(len*1.06)**2))continue;
+  placed.push([x,y]);
   shown++;
-  g.strokeStyle='#b54809';g.lineWidth=2.6;g.beginPath();
+  g.strokeStyle='#d14300';g.lineWidth=4;g.beginPath();
   if(Math.abs(ax*by-ay*bx)<1e-6){
    const a=p.polarization!=='custom'?Math.atan2(-ay,ax):.5*Math.atan2(-2*(ax*ay+bx*by),ax*ax+bx*bx-ay*ay-by*by);
    const dx=len*Math.cos(a)/2,dy=len*Math.sin(a)/2;
    g.moveTo(x-dx,y-dy);g.lineTo(x+dx,y+dy);g.stroke();
-   arrow(g,x+dx,y+dy,a,Math.min(8,len*.42));
+   arrow(g,x+dx,y+dy,a,len*.38);
   }else{
    for(let j=0;j<=40;j++){
     const t=j*Math.PI/20,c=len*.6*Math.cos(t),s=len*.6*Math.sin(t);
     g.lineTo(x+c*ax+s*bx,y-c*ay-s*by);
    }
-   g.stroke();arrow(g,x+len*.6*ax,y-len*.6*ay,Math.atan2(-by,bx),6);
+   g.stroke();arrow(g,x+len*.6*ax,y-len*.6*ay,Math.atan2(-by,bx),len*.32);
   }
  }
  $('polname').textContent=field('polarization').selectedOptions[0].text;
  $('raynote').textContent=rays.length/6+' 个光源点 · '+shown+' 个偏振标记 · σ 为无量纲归一化坐标';
+}
+function sideBar(bar,lo,hi,palette){
+ bar.replaceChildren();
+ const ramp=document.createElement('div');
+ ramp.className='ramp';
+ ramp.style.background=lo===hi?palette[Math.floor(palette.length/2)]:
+  'linear-gradient(to top,'+palette.join(',')+')';
+ bar.append(ramp);
+ for(let i=0;i<=4;i++){
+  if(lo===hi&&i!==2)continue;
+  const tick=document.createElement('span');
+  tick.style.top=(25*i)+'%';
+  const value=hi-(hi-lo)*i/4;
+  tick.textContent=Number(value.toPrecision(5)).toString();
+  if(bar.id==='intensityBar'&&i===0){tick.id='peak';tick.textContent=hi.toFixed(5)}
+  bar.append(tick);
+ }
 }
 function pupilChart(key,values,palette,unit){
  const canvas=$(key+'Map'),g=axes(canvas,'q');
@@ -608,12 +722,7 @@ function pupilChart(key,values,palette,unit){
   im.data[4*i+3]=255;
  });
  ctx.putImageData(im,0,0);g.drawImage(tmp,108.4375,108.4375,803.125,803.125);
- const bar=$(key+'Bar');
- bar.replaceChildren();
- const grad=document.createElement('div');
- grad.style.cssText='height:10px;flex:1;border-radius:6px;background:'+
-  (lo===hi?palette[1]:'linear-gradient(90deg,'+palette.join(',')+')');
- bar.append(lo.toPrecision(5),grad,hi.toPrecision(5));
+ sideBar($(key+'Bar'),lo,hi,palette);
  const out=$(key+'Val');
  out.textContent='中心 '+values[33024].toPrecision(6)+unit;
  canvas.onpointermove=e=>{
@@ -694,11 +803,12 @@ $('maskZoom').onchange=drawMask;
 function drawOptics(values){
  const size=257*257;
  sourceChart(values.subarray(2*size));
- pupilChart('phase',values.subarray(0,size),['#21489a','#f3f6f8','#be421e'],' rad');
- pupilChart('rc',values.subarray(size,2*size),['#112b53','#009e94','#ffdc72'],'');
+ pupilChart('phase',values.subarray(0,size),['#001982','#ffffff','#b00023'],' rad');
+ pupilChart('rc',values.subarray(size,2*size),['#080522','#006eb5','#ffed00'],'');
 }
 let p,data,peak,start,count,bitmap;
-const colors=['081429','1d477f','008f9b','49d9ac','ffe67b','fffde8'].map(s=>s.match(/../g).map(v=>parseInt(v,16)));
+const intensityColors=['030017','370089','006adc','00d6c1','ffbb00','fffde0'];
+const colors=intensityColors.map(s=>s.match(/../g).map(v=>parseInt(v,16)));
 function render(){
  const n=p.pixels;
  bitmap=document.createElement('canvas');bitmap.width=bitmap.height=n;
@@ -709,7 +819,7 @@ function render(){
   for(let c=0;c<3;c++) im.data[i*4+c]=(1-a)*colors[j][c]+a*colors[j+1][c];
   im.data[i*4+3]=255;
  });
- ctx.putImageData(im,0,0);$('peak').textContent=peak.toFixed(5);draw();
+ ctx.putImageData(im,0,0);sideBar($('intensityBar'),0,peak,intensityColors.map(c=>'#'+c));draw();
 }
 function draw(){
  if(!bitmap)return;
@@ -741,12 +851,27 @@ $('map').onpointermove=e=>{
  $('read').textContent='('+nm(x)+', '+nm(y)+') nm · I '+data[y*p.pixels+x].toFixed(5);
 };
 $('dir').onchange=$('zoom').onchange=draw;
-$('save').onclick=()=>{
- const n=p.pixels,axis=Array.from({length:n},(_,i)=>(i-Math.floor(n/2))*p.step);
- const rows=['y_nm/x_nm,'+axis.join(',')];
- axis.forEach((y,i)=>rows.push(y+','+data.subarray(i*n,(i+1)*n).join(',')));
- const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows.join('\n')],{type:'text/csv'}));
- a.download='aerial.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+const datasets={
+ image:{aerial:'空间像',profile_x:'X 中心截线',profile_y:'Y 中心截线'},
+ illum:{source:'光源与偏振'},maskView:{mask:'掩模透过率'},
+ objective:{phase_rad:'相位差 (rad)',rc:'RC 振幅系数'}
+};
+function chooseData(view){
+ $('dataset').replaceChildren(...Object.entries(datasets[view]).map(([k,v])=>new Option(v,k)));
+}
+chooseData('image');
+$('save').onclick=async()=>{
+ const kind=$('dataset').value,fmt=$('format').value;
+ $('save').disabled=true;$('save').textContent='导出中…';
+ try{
+  const res=await fetch('/export',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({params:p,kind,fmt})});
+  if(!res.ok)throw Error((await res.json()).error);
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(await res.blob());a.download=kind+'.'+fmt;
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+ }catch(err){$('msg').textContent='导出失败 · '+err.message}
+ finally{$('save').disabled=false;$('save').textContent='导出数据'}
 };
 $('form').onreset=()=>setTimeout(()=>{setTerms(defaults.zernike,'');syncFields();form.requestSubmit()},0);
 $('form').onsubmit=async e=>{
@@ -802,19 +927,23 @@ class Handler(BaseHTTPRequestHandler):
                    'text/html; charset=utf-8')
 
     def do_POST(self):
-        if self.path not in ('/simulate', '/optics') or self.headers.get_content_type() != 'application/json':
+        if self.path not in ('/simulate', '/optics', '/export') or self.headers.get_content_type() != 'application/json':
             return self.send_error(400)
         try:
             size = int(self.headers.get('Content-Length', 0))
             if not 0 < size <= 2097152:
                 raise ValueError('请求长度无效')
-            p = Settings(**json.loads(self.rfile.read(size)))
+            body = json.loads(self.rfile.read(size))
+            if self.path == '/export':
+                payload = export_data(Settings(**body['params']), body['kind'], body['fmt'])
+                return self.reply(payload, 'application/octet-stream')
+            p = Settings(**body)
             if self.path == '/optics':
                 maps, rays = optics(p)
                 payload = maps.astype('<f4').tobytes() + rays.astype('<f4').tobytes()
                 return self.reply(payload, 'application/octet-stream')
             result = simulate(p)
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             return self.reply(json.dumps({'error': str(exc)}).encode(), status=400)
         self.reply(len(source(p)).to_bytes(4, 'little')+result.astype('<f4').tobytes(),
                    'application/octet-stream')
@@ -964,6 +1093,35 @@ class Imaging(unittest.TestCase):
             np.testing.assert_allclose(a[:, 30:], a[:, :-30], atol=1e-12)
             np.testing.assert_allclose(a[40:], a[:-40], atol=1e-12)
             np.testing.assert_allclose(a, simulate(Settings(**opts, lines=1, rows=1)))
+
+    def test_export_formats(self):
+        from io import BytesIO
+        from scipy.io import loadmat
+        p = Settings(pixels=64, samples=9)
+        for kind in ('aerial', 'mask', 'profile_x', 'profile_y', 'source', 'phase_rad', 'rc'):
+            mat = loadmat(BytesIO(export_data(p, kind, 'mat')))
+            for fmt, sep in [('txt', '\t'), ('csv', ',')]:
+                buf = BytesIO(export_data(p, kind, fmt))
+                header = buf.readline().decode().strip().split(sep)
+                values = np.loadtxt(buf, delimiter=sep)
+                if kind in mat:
+                    y, x = header[0].split('/')
+                    np.testing.assert_allclose(mat[x].ravel(), np.array(header[1:], float))
+                    np.testing.assert_allclose(mat[y].ravel(), values[:, 0])
+                    np.testing.assert_allclose(mat[kind], values[:, 1:], atol=1e-12)
+                else:
+                    for name, column in zip(header, values.T):
+                        np.testing.assert_allclose(mat[name].ravel(), column, atol=1e-12)
+
+    def test_export_mask(self):
+        axis = np.array([-400., 0., 400.])
+        for pattern in ('line', 'lines', 'hole', 'holes', 'custom_lines', 'custom_holes', 'txt'):
+            opts = dict(pattern=pattern, txt='100\n010\n000', cell=400)
+            bright = mask_samples(Settings(**opts), axis)
+            dark = mask_samples(Settings(**opts, tone='dark'), axis)
+            np.testing.assert_array_equal(bright+dark, np.ones((3, 3)))
+            self.assertEqual(bright[1, 1], 1)
+        self.assertEqual(bright[-1, 0], 1)
 
 
 if __name__ == "__main__":

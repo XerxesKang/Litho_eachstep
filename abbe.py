@@ -332,3 +332,86 @@ def simulate(p=Settings()):
     out = np.zeros((n, n), complex)
     out[idx] = coeff[idx]
     return np.maximum(0, np.fft.fftshift(ifft2(out, norm='forward').real))
+
+
+def mask_samples(p, axis):
+    """Sample binary amplitude at mask-side coordinates in nm."""
+    x, y = axis[None, :], axis[:, None]
+
+    def distance(u, pitch, count):
+        if count == 1:
+            return u
+        offset = (count-1)/2 if count else 0
+        index = np.rint(u/pitch + offset)
+        if count:
+            index = np.clip(index, 0, count-1)
+        return u-(index-offset)*pitch
+
+    if p.pattern == 'txt':
+        a = parse_txt(p.txt)
+        ny, nx = a.shape
+        i = np.floor(x/p.cell+nx/2).astype(int)
+        j = np.floor(y/p.cell+ny/2).astype(int)
+        inside = (i >= 0) & (j >= 0) & (i < nx) & (j < ny)
+        on = inside & (a[j.clip(0, ny-1), i.clip(0, nx-1)] == 1)
+    elif 'hole' in p.pattern:
+        nx, ny = {'hole': (1, 1), 'holes': (0, 0), 'custom_holes': (p.lines, p.rows)}[p.pattern]
+        on = np.hypot(distance(x, p.pitch_x, nx), distance(y, p.pitch_y, ny)) <= p.diameter/2
+    else:
+        if p.direction == 'y' and p.pattern != 'line':
+            x, y = y, x
+        count = {'line': 1, 'lines': 0, 'custom_lines': p.lines}[p.pattern]
+        dx = distance(x, p.width*(1+1/p.ratio), count)
+        on = (dx >= -p.width/2) & (dx < p.width/2) & (abs(y) <= p.line_length/2)
+    return (on if p.tone == 'bright' else ~on).astype(np.uint8)
+
+
+def export_data(p, kind, fmt):
+    from io import BytesIO
+    from scipy.io import savemat
+
+    p.validate()
+    axis = (np.arange(p.pixels)-p.pixels//2)*p.step
+    grid = True
+    xname, yname = 'x_nm', 'y_nm'
+    if kind == 'source':
+        grid = False
+        _, rays = optics(p)
+        _, weights = weighted_source(p)
+        columns = dict(zip(('sigma_x', 'sigma_y', 'Ex_real', 'Ex_imag', 'Ey_real', 'Ey_imag'), rays.T))
+        columns['weight'] = weights
+    elif kind in ('phase_rad', 'rc'):
+        maps, _ = optics(p)
+        axis = np.linspace(-1, 1, maps.shape[-1])
+        xname, yname = 'qx', 'qy'
+        values = maps[int(kind == 'rc'), ::-1]
+    elif kind == 'mask':
+        axis = axis*p.reduction
+        values = mask_samples(p, axis)
+    elif kind in ('aerial', 'profile_x', 'profile_y'):
+        values = simulate(p)
+        if kind != 'aerial':
+            grid = False
+            along_x = kind == 'profile_x'
+            cut = (values if along_x else values.T)[p.pixels//2]
+            columns = {xname if along_x else yname: axis, 'intensity': cut}
+    else:
+        raise ValueError('未知数据类型')
+
+    if grid:
+        columns = {xname: axis, yname: axis, kind: values}
+    buf = BytesIO()
+    if fmt == 'mat':
+        savemat(buf, columns, oned_as='column')
+    elif fmt in ('csv', 'txt'):
+        sep = ',' if fmt == 'csv' else '\t'
+        if grid:
+            header = yname+'/'+xname+sep+sep.join(format(x, '.15g') for x in axis)
+            rows = np.column_stack((axis, values))
+        else:
+            header = sep.join(columns)
+            rows = np.column_stack(list(columns.values()))
+        np.savetxt(buf, rows, fmt='%.15g', delimiter=sep, header=header, comments='')
+    else:
+        raise ValueError('未知导出格式')
+    return buf.getvalue()

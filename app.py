@@ -3,7 +3,7 @@ import json
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from abbe import optics, FRINGE, Settings, simulate, source
+from abbe import export_data, optics, FRINGE, Settings, simulate, source
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -23,19 +23,23 @@ class Handler(BaseHTTPRequestHandler):
                    'text/html; charset=utf-8')
 
     def do_POST(self):
-        if self.path not in ('/simulate', '/optics') or self.headers.get_content_type() != 'application/json':
+        if self.path not in ('/simulate', '/optics', '/export') or self.headers.get_content_type() != 'application/json':
             return self.send_error(400)
         try:
             size = int(self.headers.get('Content-Length', 0))
             if not 0 < size <= 2097152:
                 raise ValueError('请求长度无效')
-            p = Settings(**json.loads(self.rfile.read(size)))
+            body = json.loads(self.rfile.read(size))
+            if self.path == '/export':
+                payload = export_data(Settings(**body['params']), body['kind'], body['fmt'])
+                return self.reply(payload, 'application/octet-stream')
+            p = Settings(**body)
             if self.path == '/optics':
                 maps, rays = optics(p)
                 payload = maps.astype('<f4').tobytes() + rays.astype('<f4').tobytes()
                 return self.reply(payload, 'application/octet-stream')
             result = simulate(p)
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             return self.reply(json.dumps({'error': str(exc)}).encode(), status=400)
         self.reply(len(source(p)).to_bytes(4, 'little')+result.astype('<f4').tobytes(),
                    'application/octet-stream')

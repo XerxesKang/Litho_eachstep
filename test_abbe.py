@@ -148,3 +148,34 @@ class Imaging(unittest.TestCase):
             np.testing.assert_allclose(a[:, 30:], a[:, :-30], atol=1e-12)
             np.testing.assert_allclose(a[40:], a[:-40], atol=1e-12)
             np.testing.assert_allclose(a, simulate(Settings(**opts, lines=1, rows=1)))
+
+    def test_export_formats(self):
+        from abbe import export_data
+        from io import BytesIO
+        from scipy.io import loadmat
+        p = Settings(pixels=64, samples=9)
+        for kind in ('aerial', 'mask', 'profile_x', 'profile_y', 'source', 'phase_rad', 'rc'):
+            mat = loadmat(BytesIO(export_data(p, kind, 'mat')))
+            for fmt, sep in [('txt', '\t'), ('csv', ',')]:
+                buf = BytesIO(export_data(p, kind, fmt))
+                header = buf.readline().decode().strip().split(sep)
+                values = np.loadtxt(buf, delimiter=sep)
+                if kind in mat:
+                    y, x = header[0].split('/')
+                    np.testing.assert_allclose(mat[x].ravel(), np.array(header[1:], float))
+                    np.testing.assert_allclose(mat[y].ravel(), values[:, 0])
+                    np.testing.assert_allclose(mat[kind], values[:, 1:], atol=1e-12)
+                else:
+                    for name, column in zip(header, values.T):
+                        np.testing.assert_allclose(mat[name].ravel(), column, atol=1e-12)
+
+    def test_export_mask(self):
+        from abbe import mask_samples
+        axis = np.array([-400., 0., 400.])
+        for pattern in ('line', 'lines', 'hole', 'holes', 'custom_lines', 'custom_holes', 'txt'):
+            opts = dict(pattern=pattern, txt='100\n010\n000', cell=400)
+            bright = mask_samples(Settings(**opts), axis)
+            dark = mask_samples(Settings(**opts, tone='dark'), axis)
+            np.testing.assert_array_equal(bright+dark, np.ones((3, 3)))
+            self.assertEqual(bright[1, 1], 1)
+        self.assertEqual(bright[-1, 0], 1)
