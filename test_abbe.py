@@ -110,3 +110,22 @@ class Imaging(unittest.TestCase):
         self.assertAlmostEqual(rc[0, 128], ((1-.225**2)/(1-.9**2))**.25)
         self.assertAlmostEqual(phase[128, -1], 2*np.pi*.02*np.sqrt(8))
         self.assertAlmostEqual(phase[128, 0], -phase[128, -1])
+
+    def test_disk_and_weighted_source(self):
+        disk = source(Settings(illumination='disk', outer=.4))
+        self.assertTrue(np.any(np.all(disk == 0, axis=1)))
+        np.testing.assert_equal(disk, source(Settings(inner=0, outer=.4)))
+        opts = dict(illumination='txt', pixels=128)
+        x = simulate(Settings(**opts, source_txt='.6 0'))
+        y = simulate(Settings(**opts, source_txt='0 .6'))
+        both = simulate(Settings(**opts, source_txt='# test\n.6,0,2\n0 .6 1'))
+        np.testing.assert_allclose(both, (2*x+y)/3, atol=1e-12)
+        for txt in ('', '0 0 -1', '1 1', '0 0 0', '0 nan'):
+            with self.assertRaises(ValueError):
+                source(Settings(**opts, source_txt=txt))
+
+    def test_dense_direction(self):
+        opts = dict(pixels=128, samples=9, zernike=[0.]*37)
+        x = simulate(Settings(**opts, direction='x', polarization='x'))
+        y = simulate(Settings(**opts, direction='y', polarization='y'))
+        np.testing.assert_allclose(x.T, y, atol=1e-12)

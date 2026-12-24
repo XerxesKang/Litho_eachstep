@@ -16,6 +16,9 @@ class Settings:
     height: float = 8000
     lines: int = 3
     ratio: float = 1
+    illumination: str = 'annular'
+    source_txt: str = ''
+    direction: str = 'x'
     inner: float = .5
     outer: float = .8
     samples: int = 41
@@ -42,15 +45,16 @@ class Settings:
                 or any(type(c) not in (int, float) or not abs(c) <= 1e7
                        for c in self.zernike)):
             raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
-        choices = dict(pattern=('line','lines','hole','holes','txt'),
+        choices = dict(illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
+                       pattern=('line','lines','hole','holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
             if getattr(self, key) not in options:
                 raise ValueError(f'{key} 选项无效')
-        if not isinstance(self.txt, str):
+        if not isinstance(self.txt, str) or not isinstance(self.source_txt, str):
             raise ValueError('TXT 格式错误')
         for key, value in asdict(self).items():
-            if key in choices or key in ('txt', 'zernike'):
+            if key in choices or key in ('txt', 'source_txt', 'zernike'):
                 continue
             if type(value) not in (int, float) or not abs(value) <= 1e7:
                 raise ValueError(f'{key} 数值无效')
@@ -63,7 +67,9 @@ class Settings:
             raise ValueError('光学和几何尺寸参数必须为正')
         if self.na >= min(self.nw, self.nm*self.reduction):
             raise ValueError('NA 必须小于晶圆折射率和掩模折射率乘缩小率')
-        if not 0 <= self.inner < self.outer <= 1:
+        if self.illumination == 'disk' and not 0 < self.outer <= 1:
+            raise ValueError('圆形照明需要 0 < σ ≤ 1')
+        if self.illumination == 'annular' and not 0 <= self.inner < self.outer <= 1:
             raise ValueError('需要 0 ≤ 内 σ < 外 σ ≤ 1')
         if self.pattern == 'txt':
             span = max(parse_txt(self.txt).shape)*self.cell
@@ -83,13 +89,46 @@ class Settings:
             raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
 
 
+def parse_source(text):
+    rows = []
+    for number, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
+        line = line.partition('#')[0].strip()
+        if not line:
+            continue
+        fields = line.split(',') if ',' in line else line.split()
+        try:
+            if len(fields) not in (2, 3):
+                raise ValueError
+            x, y, *power = map(float, fields)
+            weight = power[0] if power else 1.
+            if not np.isfinite([x, y, weight]).all() or np.hypot(x, y) > 1 or weight < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f'光源 TXT 第 {number} 行需要单位圆内的 σx、σy 和可选非负强度') from None
+        if weight:
+            rows.append((x, y, weight))
+        if len(rows) > 10201:
+            raise ValueError('光源最多 10201 个有效点')
+    if not rows:
+        raise ValueError('光源 TXT 至少需要一个正强度点')
+    data = np.array(rows)
+    return data[:, :2], data[:, 2]/data[:, 2].max()
+
+
 def source(p):
+    return weighted_source(p)[0]
+
+
+def weighted_source(p):
+    if p.illumination == 'txt':
+        return parse_source(p.source_txt)
+    inner = 0 if p.illumination == 'disk' else p.inner
     x, y = np.meshgrid(*[np.linspace(-1, 1, p.samples)]*2)
     r = np.hypot(x, y)
-    keep = (r >= p.inner-1e-12) & (r <= p.outer+1e-12)
+    keep = (r >= inner-1e-12) & (r <= p.outer+1e-12)
     if not keep.any():
-        raise ValueError('环内无采样点，请提高光源采样数')
-    return np.column_stack((x[keep], y[keep]))
+        raise ValueError('照明区域内无采样点，请提高光源采样数')
+    return np.column_stack((x[keep], y[keep])), np.ones(keep.sum())
 
 
 def jones(angle, phase):
@@ -161,6 +200,8 @@ def spectrum(p, fx, fy):
             area *= array_factor(fx*p.pitch_x/p.reduction, p.lines)
             area *= array_factor(fy*p.pitch_y/p.reduction, p.rows)
     else:
+        if p.pattern == 'lines' and p.direction == 'y':
+            fx, fy = fy, fx
         w, h = p.width/p.reduction, p.height/p.reduction
         area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
         if p.pattern == 'lines':
@@ -219,7 +260,7 @@ def optics(p):
 
 def simulate(p=Settings()):
     p.validate()
-    points = source(p)
+    points, weights = weighted_source(p)
     n = p.pixels
     radius = n*p.step*p.na/p.wavelength
     b = int(np.floor(2*radius))
@@ -234,7 +275,7 @@ def simulate(p=Settings()):
     freq = f/(n*p.step)
     mask = spectrum(p, freq[None, :], freq[:, None])
     grid = np.zeros((3, m, m), complex)
-    for sx, sy in points:
+    for (sx, sy), weight in zip(points, weights):
         e = polarization(p, sx, sy)
         x, y = f/radius+sx, f/radius+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
@@ -244,8 +285,8 @@ def simulate(p=Settings()):
         grid.fill(0)
         grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
         field = ifft2(grid, norm='forward')
-        total += np.sum(abs(field)**2, axis=0)
-        clear += rc[(ix == b) & (iy == b)].item()**2
+        total += weight*np.sum(abs(field)**2, axis=0)
+        clear += weight*rc[(ix == b) & (iy == b)].item()**2
     coeff = fft2(total/clear, norm='forward')
     out = np.zeros((n, n), complex)
     idx = np.ix_(f, f)

@@ -21,6 +21,9 @@ class Settings:
     height: float = 8000
     lines: int = 3
     ratio: float = 1
+    illumination: str = 'annular'
+    source_txt: str = ''
+    direction: str = 'x'
     inner: float = .5
     outer: float = .8
     samples: int = 41
@@ -47,15 +50,16 @@ class Settings:
                 or any(type(c) not in (int, float) or not abs(c) <= 1e7
                        for c in self.zernike)):
             raise ValueError('需要 37 个有限的 Zernike 系数，绝对值不超过 1e7 λ')
-        choices = dict(pattern=('line','lines','hole','holes','txt'),
+        choices = dict(illumination=('annular', 'disk', 'txt'), direction=('x', 'y'),
+                       pattern=('line','lines','hole','holes','txt'),
                        tone=('bright','dark'), polarization=('x','y','s','p','custom'))
         for key, options in choices.items():
             if getattr(self, key) not in options:
                 raise ValueError(f'{key} 选项无效')
-        if not isinstance(self.txt, str):
+        if not isinstance(self.txt, str) or not isinstance(self.source_txt, str):
             raise ValueError('TXT 格式错误')
         for key, value in asdict(self).items():
-            if key in choices or key in ('txt', 'zernike'):
+            if key in choices or key in ('txt', 'source_txt', 'zernike'):
                 continue
             if type(value) not in (int, float) or not abs(value) <= 1e7:
                 raise ValueError(f'{key} 数值无效')
@@ -68,7 +72,9 @@ class Settings:
             raise ValueError('光学和几何尺寸参数必须为正')
         if self.na >= min(self.nw, self.nm*self.reduction):
             raise ValueError('NA 必须小于晶圆折射率和掩模折射率乘缩小率')
-        if not 0 <= self.inner < self.outer <= 1:
+        if self.illumination == 'disk' and not 0 < self.outer <= 1:
+            raise ValueError('圆形照明需要 0 < σ ≤ 1')
+        if self.illumination == 'annular' and not 0 <= self.inner < self.outer <= 1:
             raise ValueError('需要 0 ≤ 内 σ < 外 σ ≤ 1')
         if self.pattern == 'txt':
             span = max(parse_txt(self.txt).shape)*self.cell
@@ -88,13 +94,46 @@ class Settings:
             raise ValueError('强度欠采样，请使像素间距小于 λ/(4 NA)')
 
 
+def parse_source(text):
+    rows = []
+    for number, line in enumerate(text.lstrip('\ufeff').splitlines(), 1):
+        line = line.partition('#')[0].strip()
+        if not line:
+            continue
+        fields = line.split(',') if ',' in line else line.split()
+        try:
+            if len(fields) not in (2, 3):
+                raise ValueError
+            x, y, *power = map(float, fields)
+            weight = power[0] if power else 1.
+            if not np.isfinite([x, y, weight]).all() or np.hypot(x, y) > 1 or weight < 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(f'光源 TXT 第 {number} 行需要单位圆内的 σx、σy 和可选非负强度') from None
+        if weight:
+            rows.append((x, y, weight))
+        if len(rows) > 10201:
+            raise ValueError('光源最多 10201 个有效点')
+    if not rows:
+        raise ValueError('光源 TXT 至少需要一个正强度点')
+    data = np.array(rows)
+    return data[:, :2], data[:, 2]/data[:, 2].max()
+
+
 def source(p):
+    return weighted_source(p)[0]
+
+
+def weighted_source(p):
+    if p.illumination == 'txt':
+        return parse_source(p.source_txt)
+    inner = 0 if p.illumination == 'disk' else p.inner
     x, y = np.meshgrid(*[np.linspace(-1, 1, p.samples)]*2)
     r = np.hypot(x, y)
-    keep = (r >= p.inner-1e-12) & (r <= p.outer+1e-12)
+    keep = (r >= inner-1e-12) & (r <= p.outer+1e-12)
     if not keep.any():
-        raise ValueError('环内无采样点，请提高光源采样数')
-    return np.column_stack((x[keep], y[keep]))
+        raise ValueError('照明区域内无采样点，请提高光源采样数')
+    return np.column_stack((x[keep], y[keep])), np.ones(keep.sum())
 
 
 def jones(angle, phase):
@@ -166,6 +205,8 @@ def spectrum(p, fx, fy):
             area *= array_factor(fx*p.pitch_x/p.reduction, p.lines)
             area *= array_factor(fy*p.pitch_y/p.reduction, p.rows)
     else:
+        if p.pattern == 'lines' and p.direction == 'y':
+            fx, fy = fy, fx
         w, h = p.width/p.reduction, p.height/p.reduction
         area = w*h*np.sinc(w*fx)*np.sinc(h*fy)
         if p.pattern == 'lines':
@@ -224,7 +265,7 @@ def optics(p):
 
 def simulate(p=Settings()):
     p.validate()
-    points = source(p)
+    points, weights = weighted_source(p)
     n = p.pixels
     radius = n*p.step*p.na/p.wavelength
     b = int(np.floor(2*radius))
@@ -239,7 +280,7 @@ def simulate(p=Settings()):
     freq = f/(n*p.step)
     mask = spectrum(p, freq[None, :], freq[:, None])
     grid = np.zeros((3, m, m), complex)
-    for sx, sy in points:
+    for (sx, sy), weight in zip(points, weights):
         e = polarization(p, sx, sy)
         x, y = f/radius+sx, f/radius+sy
         iy, ix = np.nonzero(y[:, None]**2+x**2 <= 1+1e-13)
@@ -249,8 +290,8 @@ def simulate(p=Settings()):
         grid.fill(0)
         grid[:, f[iy], f[ix]] = rotate(u, v, cw, e)*(pupil*mask[iy, ix])
         field = ifft2(grid, norm='forward')
-        total += np.sum(abs(field)**2, axis=0)
-        clear += rc[(ix == b) & (iy == b)].item()**2
+        total += weight*np.sum(abs(field)**2, axis=0)
+        clear += weight*rc[(ix == b) & (iy == b)].item()**2
     coeff = fft2(total/clear, norm='forward')
     out = np.zeros((n, n), complex)
     idx = np.ix_(f, f)
@@ -332,23 +373,29 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <script>
 const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
- ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'晶圆轴向位移 (nm)'}],
- ['二值薄掩模',{width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
- ['环形光源 · Jones 偏振',{inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
- ['晶圆采样',{pixels:'每轴像素数',step:'像素间距 (nm)'}]];
+ ['光源 · Jones 偏振',{wavelength:'波长 (nm)',inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
+ ['Mask · 二值薄掩模',{nm:'掩模折射率',width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
+ ['物镜',{na:'晶圆侧 NA',reduction:'缩小倍率'}],
+ ['Wafer · 晶圆',{nw:'晶圆折射率',focus:'晶圆轴向位移 (nm)',pixels:'每轴像素数',step:'像素间距 (nm)'}]];
 for(const [title,fields] of groups){
  $('fields').insertAdjacentHTML('beforeend','<fieldset><legend>'+title+'</legend>'+
  Object.entries(fields).map(([k,v])=>'<label>'+v+'<input type="number" required step="'+
  (['samples','pixels','lines','rows'].includes(k)?1:'any')+'" name="'+k+'" value="'+defaults[k]+'"></label>').join('')+'</fieldset>');
 }
 const form=$('form'), field=k=>form.elements.namedItem(k);
-field('width').parentNode.insertAdjacentHTML('beforebegin',`
+field('inner').parentNode.insertAdjacentHTML('beforebegin',`
+<label>照明方式<select name="illumination"><option value="annular">环形</option>
+<option value="disk">圆形</option><option value="txt">导入 TXT</option></select></label>
+<label style="grid-column:1/-1">光源 TXT · UTF-8，≤ 512 KiB，最多 10201 个有效点。每行 σx σy [相对强度]，例如 0.6 0 1。坐标无量纲，半径 ≤ 1。强度非负，省略为 1，零值忽略。空格、制表符或逗号分列，# 注释。
+<input id="srcfile" type="file" accept=".txt,text/plain" required></label>`);
+field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <label>图案<select name="pattern">
 <option value="lines">密集线</option><option value="line">孤立线</option>
 <option value="hole">孤立孔</option><option value="holes">密集孔</option>
 <option value="txt">导入 TXT</option></select></label>
 <label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
 <option value="dark">暗条纹 / 暗孔</option></select></label>
+<label>密集线排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
 <label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
@@ -356,7 +403,7 @@ field('samples').parentNode.insertAdjacentHTML('afterend',`
 <option value="x">X 线偏振</option><option value="y">Y 线偏振</option>
 <option value="s">S 切向</option><option value="p">P 径向</option>
 <option value="custom">自定义 Jones</option></select></label>`);
-field('focus').closest('fieldset').insertAdjacentHTML('afterend',`
+field('na').closest('fieldset').insertAdjacentHTML('afterend',`
 <details id="aberrations">
 <summary>Fringe Z1–Z37 · λ RMS <span id="nz"></span></summary>
 <p>单位圆 RMS 归一化。正 m 为余弦，负 m 为正弦。Z4 与晶圆位移相位相加。</p>
@@ -421,12 +468,17 @@ $('zfile').onchange=async()=>{
 countTerms();
 function syncFields(){
  const mode=field('pattern').value;
- const active={line:['width','height'],lines:['width','height','lines','ratio'],
+ const active={line:['width','height'],lines:['width','height','lines','ratio','direction'],
  hole:['diameter'],holes:['diameter','lines','rows','pitch_x','pitch_y'],txt:['cell','file']};
  function show(input,visible){
   input.parentNode.hidden=!visible;
   input.disabled=!visible;
  }
+ const light=field('illumination').value;
+ show($('srcfile'),light==='txt');
+ show(field('inner'),light==='annular');
+ for(const k of ['outer','samples'])show(field(k),light!=='txt');
+ field('outer').parentNode.firstChild.data=light==='disk'?'半径 σ':'外 σ';
  for(const k of Object.values(active).flat())show(field(k),active[mode].includes(k));
  field('lines').parentNode.firstChild.data=mode==='holes'?'孔列数':'条纹数';
  for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
@@ -460,15 +512,16 @@ function arrow(g,x,y,a,size){
  g.beginPath();g.moveTo(0,0);g.lineTo(-size,-size*.55);g.lineTo(-size,size*.55);g.fill();g.restore();
 }
 function sourceChart(rays){
- const g=axes($('rays'),'σ'), stride=Math.ceil((p.samples-1)/40);
- const len=Math.min(37,640*stride/(p.samples-1));
+ const imported=p.illumination==='txt', samples=p.samples||41;
+ const g=axes($('rays'),'σ'), stride=Math.ceil((samples-1)/40);
+ const len=Math.min(37,640*stride/(samples-1));
  let shown=0;
  for(let i=0;i<rays.length;i+=6){
   const [sx,sy,ax,bx,ay,by]=rays.subarray(i,i+6);
   const x=510+400*sx,y=510-400*sy;
-  g.fillStyle='#006da6';g.beginPath();g.arc(x,y,Math.min(4,240/p.samples),0,2*Math.PI);g.fill();
-  const skip=v=>Math.round(v*(p.samples-1)/2)%stride;
-  if(skip(sx)||skip(sy))continue;
+  g.fillStyle='#006da6';g.beginPath();g.arc(x,y,Math.min(4,240/samples),0,2*Math.PI);g.fill();
+  const skip=v=>Math.round(v*(samples-1)/2)%stride;
+  if(imported ? (i/6)%Math.ceil(rays.length/3000) : skip(sx)||skip(sy))continue;
   shown++;
   g.strokeStyle='#b54809';g.lineWidth=2.6;g.beginPath();
   if(Math.abs(ax*by-ay*bx)<1e-6){
@@ -582,6 +635,11 @@ $('form').onsubmit=async e=>{
  $('msg').className='';$('msg').textContent='正在计算…';$('read').textContent='';
  $('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=true);
  try{
+  if(params.illumination==='txt'){
+   const src=$('srcfile').files[0];
+   if(src.size>524288)throw Error('光源 TXT 不能超过 512 KiB');
+   params.source_txt=await src.text();
+  }
   if(params.pattern==='txt'){
    const file=$('file').files[0];
    if(file.size>1048576)throw Error('TXT 文件不能超过 1 MiB');
@@ -744,6 +802,25 @@ class Imaging(unittest.TestCase):
         self.assertAlmostEqual(rc[0, 128], ((1-.225**2)/(1-.9**2))**.25)
         self.assertAlmostEqual(phase[128, -1], 2*np.pi*.02*np.sqrt(8))
         self.assertAlmostEqual(phase[128, 0], -phase[128, -1])
+
+    def test_disk_and_weighted_source(self):
+        disk = source(Settings(illumination='disk', outer=.4))
+        self.assertTrue(np.any(np.all(disk == 0, axis=1)))
+        np.testing.assert_equal(disk, source(Settings(inner=0, outer=.4)))
+        opts = dict(illumination='txt', pixels=128)
+        x = simulate(Settings(**opts, source_txt='.6 0'))
+        y = simulate(Settings(**opts, source_txt='0 .6'))
+        both = simulate(Settings(**opts, source_txt='# test\n.6,0,2\n0 .6 1'))
+        np.testing.assert_allclose(both, (2*x+y)/3, atol=1e-12)
+        for txt in ('', '0 0 -1', '1 1', '0 0 0', '0 nan'):
+            with self.assertRaises(ValueError):
+                source(Settings(**opts, source_txt=txt))
+
+    def test_dense_direction(self):
+        opts = dict(pixels=128, samples=9, zernike=[0.]*37)
+        x = simulate(Settings(**opts, direction='x', polarization='x'))
+        y = simulate(Settings(**opts, direction='y', polarization='y'))
+        np.testing.assert_allclose(x.T, y, atol=1e-12)
 
 
 if __name__ == "__main__":

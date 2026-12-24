@@ -69,23 +69,29 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <script>
 const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
- ['投影物镜',{wavelength:'波长 (nm)',na:'晶圆侧 NA',nm:'掩模折射率',nw:'晶圆折射率',reduction:'缩小倍率',focus:'晶圆轴向位移 (nm)'}],
- ['二值薄掩模',{width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
- ['环形光源 · Jones 偏振',{inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
- ['晶圆采样',{pixels:'每轴像素数',step:'像素间距 (nm)'}]];
+ ['光源 · Jones 偏振',{wavelength:'波长 (nm)',inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
+ ['Mask · 二值薄掩模',{nm:'掩模折射率',width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
+ ['物镜',{na:'晶圆侧 NA',reduction:'缩小倍率'}],
+ ['Wafer · 晶圆',{nw:'晶圆折射率',focus:'晶圆轴向位移 (nm)',pixels:'每轴像素数',step:'像素间距 (nm)'}]];
 for(const [title,fields] of groups){
  $('fields').insertAdjacentHTML('beforeend','<fieldset><legend>'+title+'</legend>'+
  Object.entries(fields).map(([k,v])=>'<label>'+v+'<input type="number" required step="'+
  (['samples','pixels','lines','rows'].includes(k)?1:'any')+'" name="'+k+'" value="'+defaults[k]+'"></label>').join('')+'</fieldset>');
 }
 const form=$('form'), field=k=>form.elements.namedItem(k);
-field('width').parentNode.insertAdjacentHTML('beforebegin',`
+field('inner').parentNode.insertAdjacentHTML('beforebegin',`
+<label>照明方式<select name="illumination"><option value="annular">环形</option>
+<option value="disk">圆形</option><option value="txt">导入 TXT</option></select></label>
+<label style="grid-column:1/-1">光源 TXT · UTF-8，≤ 512 KiB，最多 10201 个有效点。每行 σx σy [相对强度]，例如 0.6 0 1。坐标无量纲，半径 ≤ 1。强度非负，省略为 1，零值忽略。空格、制表符或逗号分列，# 注释。
+<input id="srcfile" type="file" accept=".txt,text/plain" required></label>`);
+field('nm').parentNode.insertAdjacentHTML('beforebegin',`
 <label>图案<select name="pattern">
 <option value="lines">密集线</option><option value="line">孤立线</option>
 <option value="hole">孤立孔</option><option value="holes">密集孔</option>
 <option value="txt">导入 TXT</option></select></label>
 <label>极性<select name="tone"><option value="bright">亮条纹 / 亮孔</option>
 <option value="dark">暗条纹 / 暗孔</option></select></label>
+<label>密集线排列方向<select name="direction"><option value="x">沿 X 排列 · 竖线</option><option value="y">沿 Y 排列 · 横线</option></select></label>
 <label style="grid-column:1/-1">UTF-8 TXT，≤ 1 MiB，最大 512 × 512。首行为顶部，各行等长。0/1 连写或用空格、制表符、逗号分隔，支持 # 注释。例：010、111、010 分三行。1 为图案，0 为背景。
 <input id="file" type="file" accept=".txt,text/plain" required></label>`);
 field('samples').parentNode.insertAdjacentHTML('afterend',`
@@ -93,7 +99,7 @@ field('samples').parentNode.insertAdjacentHTML('afterend',`
 <option value="x">X 线偏振</option><option value="y">Y 线偏振</option>
 <option value="s">S 切向</option><option value="p">P 径向</option>
 <option value="custom">自定义 Jones</option></select></label>`);
-field('focus').closest('fieldset').insertAdjacentHTML('afterend',`
+field('na').closest('fieldset').insertAdjacentHTML('afterend',`
 <details id="aberrations">
 <summary>Fringe Z1–Z37 · λ RMS <span id="nz"></span></summary>
 <p>单位圆 RMS 归一化。正 m 为余弦，负 m 为正弦。Z4 与晶圆位移相位相加。</p>
@@ -158,12 +164,17 @@ $('zfile').onchange=async()=>{
 countTerms();
 function syncFields(){
  const mode=field('pattern').value;
- const active={line:['width','height'],lines:['width','height','lines','ratio'],
+ const active={line:['width','height'],lines:['width','height','lines','ratio','direction'],
  hole:['diameter'],holes:['diameter','lines','rows','pitch_x','pitch_y'],txt:['cell','file']};
  function show(input,visible){
   input.parentNode.hidden=!visible;
   input.disabled=!visible;
  }
+ const light=field('illumination').value;
+ show($('srcfile'),light==='txt');
+ show(field('inner'),light==='annular');
+ for(const k of ['outer','samples'])show(field(k),light!=='txt');
+ field('outer').parentNode.firstChild.data=light==='disk'?'半径 σ':'外 σ';
  for(const k of Object.values(active).flat())show(field(k),active[mode].includes(k));
  field('lines').parentNode.firstChild.data=mode==='holes'?'孔列数':'条纹数';
  for(const k of ['angle','phase'])show(field(k),field('polarization').value==='custom');
@@ -197,15 +208,16 @@ function arrow(g,x,y,a,size){
  g.beginPath();g.moveTo(0,0);g.lineTo(-size,-size*.55);g.lineTo(-size,size*.55);g.fill();g.restore();
 }
 function sourceChart(rays){
- const g=axes($('rays'),'σ'), stride=Math.ceil((p.samples-1)/40);
- const len=Math.min(37,640*stride/(p.samples-1));
+ const imported=p.illumination==='txt', samples=p.samples||41;
+ const g=axes($('rays'),'σ'), stride=Math.ceil((samples-1)/40);
+ const len=Math.min(37,640*stride/(samples-1));
  let shown=0;
  for(let i=0;i<rays.length;i+=6){
   const [sx,sy,ax,bx,ay,by]=rays.subarray(i,i+6);
   const x=510+400*sx,y=510-400*sy;
-  g.fillStyle='#006da6';g.beginPath();g.arc(x,y,Math.min(4,240/p.samples),0,2*Math.PI);g.fill();
-  const skip=v=>Math.round(v*(p.samples-1)/2)%stride;
-  if(skip(sx)||skip(sy))continue;
+  g.fillStyle='#006da6';g.beginPath();g.arc(x,y,Math.min(4,240/samples),0,2*Math.PI);g.fill();
+  const skip=v=>Math.round(v*(samples-1)/2)%stride;
+  if(imported ? (i/6)%Math.ceil(rays.length/3000) : skip(sx)||skip(sy))continue;
   shown++;
   g.strokeStyle='#b54809';g.lineWidth=2.6;g.beginPath();
   if(Math.abs(ax*by-ay*bx)<1e-6){
@@ -319,6 +331,11 @@ $('form').onsubmit=async e=>{
  $('msg').className='';$('msg').textContent='正在计算…';$('read').textContent='';
  $('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=true);
  try{
+  if(params.illumination==='txt'){
+   const src=$('srcfile').files[0];
+   if(src.size>524288)throw Error('光源 TXT 不能超过 512 KiB');
+   params.source_txt=await src.text();
+  }
   if(params.pattern==='txt'){
    const file=$('file').files[0];
    if(file.size>1048576)throw Error('TXT 文件不能超过 1 MiB');
