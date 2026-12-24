@@ -368,20 +368,35 @@ def mask_samples(p, axis):
 
 def export_data(p, kind, fmt):
     from io import BytesIO
-    from scipy.io import savemat
+    from zipfile import ZipFile, ZIP_DEFLATED
 
     p.validate()
+    if kind != 'all':
+        return encode_dataset(p, kind, fmt)
+    image = simulate(p)
+    charts = optics(p)
+    buf = BytesIO()
+    with ZipFile(buf, 'w', compression=ZIP_DEFLATED) as archive:
+        for name in ('aerial', 'profile_x', 'profile_y', 'source', 'mask', 'phase_rad', 'rc'):
+            archive.writestr(f'{name}.{fmt}', encode_dataset(p, name, fmt, image, charts))
+    return buf.getvalue()
+
+
+def encode_dataset(p, kind, fmt, image=None, charts=None):
+    from io import BytesIO
+    from scipy.io import savemat
+
     axis = (np.arange(p.pixels)-p.pixels//2)*p.step
     grid = True
     xname, yname = 'x_nm', 'y_nm'
     if kind == 'source':
         grid = False
-        _, rays = optics(p)
+        _, rays = charts if charts is not None else optics(p)
         _, weights = weighted_source(p)
         columns = dict(zip(('sigma_x', 'sigma_y', 'Ex_real', 'Ex_imag', 'Ey_real', 'Ey_imag'), rays.T))
         columns['weight'] = weights
     elif kind in ('phase_rad', 'rc'):
-        maps, _ = optics(p)
+        maps, _ = charts if charts is not None else optics(p)
         axis = np.linspace(-1, 1, maps.shape[-1])
         xname, yname = 'qx', 'qy'
         values = maps[int(kind == 'rc'), ::-1]
@@ -389,7 +404,7 @@ def export_data(p, kind, fmt):
         axis = axis*p.reduction
         values = mask_samples(p, axis)
     elif kind in ('aerial', 'profile_x', 'profile_y'):
-        values = simulate(p)
+        values = image if image is not None else simulate(p)
         if kind != 'aerial':
             grid = False
             along_x = kind == 'profile_x'
@@ -398,13 +413,19 @@ def export_data(p, kind, fmt):
     else:
         raise ValueError('未知数据类型')
 
-    if grid:
-        columns = {xname: axis, yname: axis, kind: values}
     buf = BytesIO()
-    if fmt == 'mat':
-        savemat(buf, columns, oned_as='column')
-    elif fmt in ('csv', 'txt'):
-        sep = ',' if fmt == 'csv' else '\t'
+    if fmt in ('txt', 'mesh', 'mat'):
+        if kind == 'source':
+            # Ex/Ey real and imaginary parts, followed by relative intensity.
+            values = np.column_stack((rays[:, 2:], weights))
+        elif not grid:
+            values = cut[:, None]
+        if fmt == 'mat':
+            savemat(buf, {kind: values})
+        else:
+            np.savetxt(buf, values, fmt='%.15g', delimiter='\t')
+    elif fmt == 'csv':
+        sep = ','
         if grid:
             header = yname+'/'+xname+sep+sep.join(format(x, '.15g') for x in axis)
             rows = np.column_stack((axis, values))

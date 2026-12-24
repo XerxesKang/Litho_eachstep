@@ -373,20 +373,35 @@ def mask_samples(p, axis):
 
 def export_data(p, kind, fmt):
     from io import BytesIO
-    from scipy.io import savemat
+    from zipfile import ZipFile, ZIP_DEFLATED
 
     p.validate()
+    if kind != 'all':
+        return encode_dataset(p, kind, fmt)
+    image = simulate(p)
+    charts = optics(p)
+    buf = BytesIO()
+    with ZipFile(buf, 'w', compression=ZIP_DEFLATED) as archive:
+        for name in ('aerial', 'profile_x', 'profile_y', 'source', 'mask', 'phase_rad', 'rc'):
+            archive.writestr(f'{name}.{fmt}', encode_dataset(p, name, fmt, image, charts))
+    return buf.getvalue()
+
+
+def encode_dataset(p, kind, fmt, image=None, charts=None):
+    from io import BytesIO
+    from scipy.io import savemat
+
     axis = (np.arange(p.pixels)-p.pixels//2)*p.step
     grid = True
     xname, yname = 'x_nm', 'y_nm'
     if kind == 'source':
         grid = False
-        _, rays = optics(p)
+        _, rays = charts if charts is not None else optics(p)
         _, weights = weighted_source(p)
         columns = dict(zip(('sigma_x', 'sigma_y', 'Ex_real', 'Ex_imag', 'Ey_real', 'Ey_imag'), rays.T))
         columns['weight'] = weights
     elif kind in ('phase_rad', 'rc'):
-        maps, _ = optics(p)
+        maps, _ = charts if charts is not None else optics(p)
         axis = np.linspace(-1, 1, maps.shape[-1])
         xname, yname = 'qx', 'qy'
         values = maps[int(kind == 'rc'), ::-1]
@@ -394,7 +409,7 @@ def export_data(p, kind, fmt):
         axis = axis*p.reduction
         values = mask_samples(p, axis)
     elif kind in ('aerial', 'profile_x', 'profile_y'):
-        values = simulate(p)
+        values = image if image is not None else simulate(p)
         if kind != 'aerial':
             grid = False
             along_x = kind == 'profile_x'
@@ -403,13 +418,19 @@ def export_data(p, kind, fmt):
     else:
         raise ValueError('未知数据类型')
 
-    if grid:
-        columns = {xname: axis, yname: axis, kind: values}
     buf = BytesIO()
-    if fmt == 'mat':
-        savemat(buf, columns, oned_as='column')
-    elif fmt in ('csv', 'txt'):
-        sep = ',' if fmt == 'csv' else '\t'
+    if fmt in ('txt', 'mesh', 'mat'):
+        if kind == 'source':
+            # Ex/Ey real and imaginary parts, followed by relative intensity.
+            values = np.column_stack((rays[:, 2:], weights))
+        elif not grid:
+            values = cut[:, None]
+        if fmt == 'mat':
+            savemat(buf, {kind: values})
+        else:
+            np.savetxt(buf, values, fmt='%.15g', delimiter='\t')
+    elif fmt == 'csv':
+        sep = ','
         if grid:
             header = yname+'/'+xname+sep+sep.join(format(x, '.15g') for x in axis)
             rows = np.column_stack((axis, values))
@@ -474,8 +495,8 @@ summary{cursor:pointer;color:#087d77;font-size:14px;font-weight:700}
 <button data-view="objective">物镜光瞳</button>
 </nav>
 <div id="downloads"><select id="dataset" aria-label="导出内容"></select>
-<select id="format" aria-label="文件格式"><option value="csv">CSV</option><option value="txt">TXT</option><option value="mat">MAT</option></select>
-<button id="save" disabled>导出数据</button></div>
+<select id="format" aria-label="文件格式"><option value="csv">CSV</option><option value="txt">TXT</option><option value="mesh">MESH</option><option value="mat">MAT</option></select>
+<button id="save" disabled>导出数据</button><button id="saveAll" disabled>全部导出 ZIP</button></div>
 <div id="msg" role="status"></div>
 <article id="maskView" hidden>
 <section><h2>掩模面 · 二值透过率</h2><select id="maskZoom" aria-label="掩模放大倍率">
@@ -514,8 +535,8 @@ const $=id=>document.getElementById(id), defaults=__DEFAULTS__;
 const groups=[
  ['光源 · Jones 偏振',{wavelength:'波长 (nm)',inner:'内 σ',outer:'外 σ',samples:'每轴采样数',angle:'偏振幅角 (°)',phase:'Y 相对 X 相位 (°)'}],
  ['Mask · 二值薄掩模',{nm:'掩模折射率',width:'线宽 (nm)',height:'长度 (nm)',lines:'条纹数',ratio:'线空比',diameter:'孔径 (nm)',rows:'孔行数',pitch_x:'X 中心距 (nm)',pitch_y:'Y 中心距 (nm)',cell:'TXT 单元边长 (nm)'}],
- ['物镜',{na:'晶圆侧 NA',reduction:'缩小倍率'}],
- ['Wafer · 晶圆',{nw:'晶圆折射率',focus:'晶圆轴向位移 (nm)',pixels:'每轴像素数',step:'像素间距 (nm)'}]];
+ ['物镜',{reduction:'缩小倍率'}],
+ ['Wafer · 晶圆',{na:'晶圆侧 NA',nw:'晶圆折射率',focus:'晶圆轴向位移 (nm)',pixels:'每轴像素数',step:'像素间距 (nm)'}]];
 for(const [title,fields] of groups){
  $('fields').insertAdjacentHTML('beforeend','<fieldset><legend>'+title+'</legend>'+
  Object.entries(fields).map(([k,v])=>'<label>'+v+'<input type="number" required step="'+
@@ -545,7 +566,7 @@ field('samples').parentNode.insertAdjacentHTML('afterend',`
 <option value="x">X 线偏振</option><option value="y">Y 线偏振</option>
 <option value="s">S 切向</option><option value="p">P 径向</option>
 <option value="custom">自定义 Jones</option></select></label>`);
-field('na').closest('fieldset').insertAdjacentHTML('afterend',`
+field('reduction').closest('fieldset').insertAdjacentHTML('afterend',`
 <details id="aberrations">
 <summary>Fringe Z1–Z37 · λ RMS <span id="nz"></span></summary>
 <p>单位圆 RMS 归一化。正 m 为余弦，负 m 为正弦。Z4 与晶圆位移相位相加。</p>
@@ -860,18 +881,22 @@ function chooseData(view){
  $('dataset').replaceChildren(...Object.entries(datasets[view]).map(([k,v])=>new Option(v,k)));
 }
 chooseData('image');
-$('save').onclick=async()=>{
- const kind=$('dataset').value,fmt=$('format').value;
- $('save').disabled=true;$('save').textContent='导出中…';
+$('save').onclick=()=>downloadData($('dataset').value);
+$('saveAll').onclick=()=>downloadData('all');
+async function downloadData(kind){
+ const fmt=$('format').value,button=kind==='all'?$('saveAll'):$('save');
+ const label=button.textContent;
+ $('save').disabled=$('saveAll').disabled=true;
+ button.textContent='导出中…';
  try{
   const res=await fetch('/export',{method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({params:p,kind,fmt})});
   if(!res.ok)throw Error((await res.json()).error);
   const a=document.createElement('a');
-  a.href=URL.createObjectURL(await res.blob());a.download=kind+'.'+fmt;
+  a.href=URL.createObjectURL(await res.blob());a.download=kind==='all'?'litho_'+fmt+'.zip':kind+'.'+fmt;
   a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
  }catch(err){$('msg').textContent='导出失败 · '+err.message}
- finally{$('save').disabled=false;$('save').textContent='导出数据'}
+ finally{$('save').disabled=$('saveAll').disabled=false;button.textContent=label}
 };
 $('form').onreset=()=>setTimeout(()=>{setTerms(defaults.zernike,'');syncFields();form.requestSubmit()},0);
 $('form').onsubmit=async e=>{
@@ -901,7 +926,7 @@ $('form').onsubmit=async e=>{
   $('msg').textContent=p.pixels+' × '+p.pixels+' px　·　'+new DataView(buf).getUint32(0,true)+' 个光源点　·　全透强度 = 1';
   if(['lines','holes'].includes(p.pattern)&&data.every(v=>v===data[0]))
    $('msg').textContent+=' · 空间像均匀，请检查周期与光瞳通带';
-  $('save').disabled=false;
+  $('save').disabled=$('saveAll').disabled=false;
  }catch(err){$('msg').className='bad';$('msg').textContent=err.message+(bitmap?'（保留上次结果）':'')}
  finally{$('form').querySelectorAll('input,button,select').forEach(el=>el.disabled=false);syncFields()}
 };
@@ -1100,18 +1125,24 @@ class Imaging(unittest.TestCase):
         p = Settings(pixels=64, samples=9)
         for kind in ('aerial', 'mask', 'profile_x', 'profile_y', 'source', 'phase_rad', 'rc'):
             mat = loadmat(BytesIO(export_data(p, kind, 'mat')))
-            for fmt, sep in [('txt', '\t'), ('csv', ',')]:
-                buf = BytesIO(export_data(p, kind, fmt))
-                header = buf.readline().decode().strip().split(sep)
-                values = np.loadtxt(buf, delimiter=sep)
-                if kind in mat:
-                    y, x = header[0].split('/')
-                    np.testing.assert_allclose(mat[x].ravel(), np.array(header[1:], float))
-                    np.testing.assert_allclose(mat[y].ravel(), values[:, 0])
-                    np.testing.assert_allclose(mat[kind], values[:, 1:], atol=1e-12)
-                else:
-                    for name, column in zip(header, values.T):
-                        np.testing.assert_allclose(mat[name].ravel(), column, atol=1e-12)
+            self.assertEqual([k for k in mat if not k.startswith('__')], [kind])
+            csv = BytesIO(export_data(p, kind, 'csv'))
+            header = csv.readline().decode().strip().split(',')
+            table = np.loadtxt(csv, delimiter=',')
+            if kind == 'source':
+                self.assertEqual(header[:2], ['sigma_x', 'sigma_y'])
+                expected = table[:, 2:]
+            elif kind.startswith('profile'):
+                self.assertEqual(header[1], 'intensity')
+                expected = table[:, 1:]
+            else:
+                self.assertIn('/', header[0])
+                expected = table[:, 1:]
+            np.testing.assert_allclose(mat[kind], expected, atol=1e-12)
+            for fmt in ('txt', 'mesh'):
+                raw = BytesIO(export_data(p, kind, fmt))
+                values = np.loadtxt(raw, comments=None, ndmin=2)
+                np.testing.assert_allclose(values, expected, atol=1e-12)
 
     def test_export_mask(self):
         axis = np.array([-400., 0., 400.])
@@ -1122,6 +1153,22 @@ class Imaging(unittest.TestCase):
             np.testing.assert_array_equal(bright+dark, np.ones((3, 3)))
             self.assertEqual(bright[1, 1], 1)
         self.assertEqual(bright[-1, 0], 1)
+
+    def test_all_exports(self):
+        from io import BytesIO
+        from zipfile import ZipFile
+        from scipy.io import loadmat
+        p = Settings(pixels=64, samples=9)
+        names = 'aerial profile_x profile_y source mask phase_rad rc'.split()
+        for fmt in ('mesh', 'txt', 'csv', 'mat'):
+            with ZipFile(BytesIO(export_data(p, 'all', fmt))) as archive:
+                self.assertCountEqual(archive.namelist(), [f'{k}.{fmt}' for k in names])
+                for k in names:
+                    payload = archive.read(f'{k}.{fmt}')
+                    if fmt == 'mat':
+                        self.assertIn(k, loadmat(BytesIO(payload)))
+                    else:
+                        self.assertEqual(payload, export_data(p, k, fmt))
 
 
 if __name__ == "__main__":

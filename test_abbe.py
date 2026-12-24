@@ -156,18 +156,24 @@ class Imaging(unittest.TestCase):
         p = Settings(pixels=64, samples=9)
         for kind in ('aerial', 'mask', 'profile_x', 'profile_y', 'source', 'phase_rad', 'rc'):
             mat = loadmat(BytesIO(export_data(p, kind, 'mat')))
-            for fmt, sep in [('txt', '\t'), ('csv', ',')]:
-                buf = BytesIO(export_data(p, kind, fmt))
-                header = buf.readline().decode().strip().split(sep)
-                values = np.loadtxt(buf, delimiter=sep)
-                if kind in mat:
-                    y, x = header[0].split('/')
-                    np.testing.assert_allclose(mat[x].ravel(), np.array(header[1:], float))
-                    np.testing.assert_allclose(mat[y].ravel(), values[:, 0])
-                    np.testing.assert_allclose(mat[kind], values[:, 1:], atol=1e-12)
-                else:
-                    for name, column in zip(header, values.T):
-                        np.testing.assert_allclose(mat[name].ravel(), column, atol=1e-12)
+            self.assertEqual([k for k in mat if not k.startswith('__')], [kind])
+            csv = BytesIO(export_data(p, kind, 'csv'))
+            header = csv.readline().decode().strip().split(',')
+            table = np.loadtxt(csv, delimiter=',')
+            if kind == 'source':
+                self.assertEqual(header[:2], ['sigma_x', 'sigma_y'])
+                expected = table[:, 2:]
+            elif kind.startswith('profile'):
+                self.assertEqual(header[1], 'intensity')
+                expected = table[:, 1:]
+            else:
+                self.assertIn('/', header[0])
+                expected = table[:, 1:]
+            np.testing.assert_allclose(mat[kind], expected, atol=1e-12)
+            for fmt in ('txt', 'mesh'):
+                raw = BytesIO(export_data(p, kind, fmt))
+                values = np.loadtxt(raw, comments=None, ndmin=2)
+                np.testing.assert_allclose(values, expected, atol=1e-12)
 
     def test_export_mask(self):
         from abbe import mask_samples
@@ -179,3 +185,20 @@ class Imaging(unittest.TestCase):
             np.testing.assert_array_equal(bright+dark, np.ones((3, 3)))
             self.assertEqual(bright[1, 1], 1)
         self.assertEqual(bright[-1, 0], 1)
+
+    def test_all_exports(self):
+        from abbe import export_data
+        from io import BytesIO
+        from zipfile import ZipFile
+        from scipy.io import loadmat
+        p = Settings(pixels=64, samples=9)
+        names = 'aerial profile_x profile_y source mask phase_rad rc'.split()
+        for fmt in ('mesh', 'txt', 'csv', 'mat'):
+            with ZipFile(BytesIO(export_data(p, 'all', fmt))) as archive:
+                self.assertCountEqual(archive.namelist(), [f'{k}.{fmt}' for k in names])
+                for k in names:
+                    payload = archive.read(f'{k}.{fmt}')
+                    if fmt == 'mat':
+                        self.assertIn(k, loadmat(BytesIO(payload)))
+                    else:
+                        self.assertEqual(payload, export_data(p, k, fmt))
