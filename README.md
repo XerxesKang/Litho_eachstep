@@ -29,3 +29,16 @@ python app.py
 TXT 最多 512 行 × 512 列、1 MiB。每行等长，0/1 可连续写或用空格、制表符、逗号分隔。忽略空行和 # 后的注释。首行在上，首列在左。可导入 mask_example.txt，单元边长填 800 nm，得到十字形。亮极性下 1 透光，0 和矩阵外区域遮光。暗极性对整个视场的振幅透过率取补。圆孔采用圆盘解析频谱，TXT 对每个方形单元的振幅谱进行相干叠加。
 
 X、Y 为固定线偏振。对每个光源点的方位角 φ，S 取切向 Jones 向量 (−sin φ, cos φ)，P 取径向 (cos φ, sin φ)，轴上约定 φ = 0。自定义模式保留幅角和相位设置。
+
+## 单文件快速验证
+
+只需复制 [litho_single.py](litho_single.py) 到空目录，保存为 UTF-8。GUI、计算和测试均已内嵌。
+
+```sh
+python -m pip install "numpy>=1.24" "scipy>=1.10"
+python litho_single.py --test
+python litho_single.py
+```
+
+浏览器打开终端输出的地址。默认参数的峰值约为 0.84975，光源点数为 492。端口占用时运行 `python litho_single.py --port 0` 自动选取可用端口。
+维护多文件源码后运行 `python build_single.py` 重新生成单文件。
